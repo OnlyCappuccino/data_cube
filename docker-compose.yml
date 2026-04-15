@@ -1,0 +1,78 @@
+services:
+  neo4j:
+    image: neo4j:5.21
+    container_name: semantic-cube-neo4j
+    environment:
+      - NEO4J_AUTH=neo4j/password
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+
+  model-gateway:
+    build: .
+    container_name: semantic-cube-model-gateway
+    command: uvicorn app.model_gateway:app --host 0.0.0.0 --port 8010
+    ports:
+      - "8010:8010"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8010/healthz').read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: .
+    container_name: semantic-cube-api
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      - TASK_DB_PATH=/runtime/tasks.db
+      - DEFAULT_MAX_ATTEMPTS=3
+      - MODEL_GATEWAY_MODE=http
+      - MODEL_GATEWAY_URL=http://model-gateway:8010
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=password
+      - NEO4J_DATABASE=neo4j
+    depends_on:
+      model-gateway:
+        condition: service_healthy
+      neo4j:
+        condition: service_started
+    volumes:
+      - ./runtime:/runtime
+      - ./data:/data
+
+  worker:
+    build: .
+    container_name: semantic-cube-worker
+    command: python -m app.worker
+    environment:
+      - TASK_DB_PATH=/runtime/tasks.db
+      - TASK_POLL_INTERVAL_SECONDS=1
+      - MODEL_GATEWAY_MODE=http
+      - MODEL_GATEWAY_URL=http://model-gateway:8010
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=password
+      - NEO4J_DATABASE=neo4j
+      - QUERY_PREFETCH_LIMIT=200
+    depends_on:
+      model-gateway:
+        condition: service_healthy
+      neo4j:
+        condition: service_started
+      api:
+        condition: service_started
+    volumes:
+      - ./runtime:/runtime
+      - ./data:/data
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+

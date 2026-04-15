@@ -1,0 +1,1 @@
+{"samples": [{"patch_id": "patch-a", "image_uri": "/images/flood_building_a.png", "tensor_uri": "/tensors/patch-a.zarr", "metadata": {"atoms": ["water", "building", "road"]}}, {"patch_id": "patch-b", "image_uri": "/images/cloud_only_b.png", "tensor_uri": "/tensors/patch-b.zarr", "metadata": {"atoms": ["cloud"]}}]}

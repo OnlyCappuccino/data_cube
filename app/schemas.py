@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class IngestCreateRequest(BaseModel):
+    manifest_path: str = Field(..., description="Path to JSON manifest with sample list.")
+    max_attempts: int | None = Field(
+        default=None, ge=1, le=10, description="Override default retry count."
+    )
+
+
+class QueryCreateRequest(BaseModel):
+    query_text: str = Field(..., min_length=1)
+    top_k: int = Field(default=10, ge=1, le=100)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+
+
+class TaskAcceptedResponse(BaseModel):
+    task_id: str
+    status: str
+
+
+class TaskStatusResponse(BaseModel):
+    task_id: str
+    task_type: str
+    status: str
+    attempts: int
+    max_attempts: int
+    error: str | None
+    result: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+

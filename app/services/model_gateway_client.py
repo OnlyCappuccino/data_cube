@@ -31,7 +31,7 @@ class ModelGateway(Protocol):
 @dataclass
 class HttpModelGatewayClient:
     base_url: str
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = 300.0
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url.rstrip('/')}{path}"
@@ -90,4 +90,3 @@ class LocalModelGatewayClient:
 
     def embed_text(self, text: str) -> list[float]:
         return clip_embed_text(text)
-

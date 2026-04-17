@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services.model_gateway_real import GatewayRuntimeSettings, RealModelGatewayBackend
 from app.services.stub_models import (
     clip_embed_image,
     clip_embed_text,
@@ -13,6 +15,7 @@ from app.services.stub_models import (
 )
 
 app = FastAPI(title="Model Gateway", version="0.1.0")
+logger = logging.getLogger("uvicorn.error")
 
 
 class DecomposeRequest(BaseModel):
@@ -32,13 +35,49 @@ class EmbedImageRequest(BaseModel):
     image_uri: str
 
 
+gateway_settings = GatewayRuntimeSettings()
+real_backend = RealModelGatewayBackend(gateway_settings)
+
+
+@app.on_event("startup")
+def startup_prewarm() -> None:
+    if gateway_settings.model_gateway_backend.lower() != "real_local":
+        return
+    if gateway_settings.clip_backend.lower() != "remoteclip_local":
+        return
+    if not gateway_settings.clip_prewarm_on_startup:
+        return
+    try:
+        real_backend.prewarm_clip()
+    except Exception as exc:
+        # Keep the service online and expose failure via /healthz for diagnosis.
+        real_backend.set_clip_prewarm_error(str(exc))
+        logger.exception("CLIP prewarm failed; service will continue without ready CLIP runtime")
+
+
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
-    return {"status": "ok"}
+    payload: dict[str, str] = {
+        "status": "ok",
+        "backend": gateway_settings.model_gateway_backend,
+    }
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        payload["clip_backend"] = gateway_settings.clip_backend
+        payload["clip_status"] = real_backend.clip_status()
+        payload["clip_prewarm_on_startup"] = str(gateway_settings.clip_prewarm_on_startup).lower()
+        clip_error = real_backend.clip_error()
+        if clip_error:
+            payload["clip_error"] = clip_error
+    return payload
 
 
 @app.post("/internal/decompose_task")
 def decompose_task(req: DecomposeRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.decompose_task(req.text)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"MM-Text backend failed: {exc}") from exc
     spec = decompose_task_heuristic(req.text)
     return {
         "required_atoms": spec.required_atoms,
@@ -49,6 +88,11 @@ def decompose_task(req: DecomposeRequest) -> dict[str, Any]:
 
 @app.post("/internal/extract_atomic_semantics")
 def extract_atomic_semantics(req: ExtractRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.extract_atomic_semantics(req.image_uri, req.metadata)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"MM-Vision backend failed: {exc}") from exc
     atoms = extract_atomic_semantics_heuristic(req.image_uri, req.metadata)
     return {
         "atoms": atoms,
@@ -61,10 +105,19 @@ def extract_atomic_semantics(req: ExtractRequest) -> dict[str, Any]:
 
 @app.post("/internal/embed_text")
 def embed_text(req: EmbedTextRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.embed_text(req.text)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"CLIP text backend failed: {exc}") from exc
     return {"embedding": clip_embed_text(req.text), "model": "clip-text"}
 
 
 @app.post("/internal/embed_image")
 def embed_image(req: EmbedImageRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.embed_image(req.image_uri)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"CLIP image backend failed: {exc}") from exc
     return {"embedding": clip_embed_image(req.image_uri), "model": "clip-image"}
-

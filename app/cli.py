@@ -57,6 +57,67 @@ def query_status(
     typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
 
 
+@app.command("cube-window")
+def cube_window(
+    x_min: int = typer.Option(...),
+    y_min: int = typer.Option(...),
+    x_max: int = typer.Option(...),
+    y_max: int = typer.Option(...),
+    time_start: str | None = typer.Option(None),
+    time_end: str | None = typer.Option(None),
+    channels: str | None = typer.Option(None, help="Comma-separated channel indices."),
+    api_url: str = typer.Option("http://localhost:8000", help="API base URL."),
+) -> None:
+    params: dict[str, str | int] = {
+        "x_min": x_min,
+        "y_min": y_min,
+        "x_max": x_max,
+        "y_max": y_max,
+        "fmt": "json",
+    }
+    if time_start:
+        params["time_start"] = time_start
+    if time_end:
+        params["time_end"] = time_end
+    if channels:
+        params["channels"] = channels
+
+    with _client(api_url) as client:
+        resp = client.get("/v1/cube/window", params=params)
+        resp.raise_for_status()
+    typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
+
+
+@app.command("cube-window-geo")
+def cube_window_geo(
+    bbox: str = typer.Option(..., help="minx,miny,maxx,maxy"),
+    crs: str = typer.Option("EPSG:4326"),
+    out_width: int = typer.Option(256, min=1, max=4096),
+    out_height: int = typer.Option(256, min=1, max=4096),
+    time_start: str | None = typer.Option(None),
+    time_end: str | None = typer.Option(None),
+    channels: str | None = typer.Option(None, help="Comma-separated channel indices."),
+    api_url: str = typer.Option("http://localhost:8000", help="API base URL."),
+) -> None:
+    params: dict[str, str | int] = {
+        "bbox": bbox,
+        "crs": crs,
+        "out_width": out_width,
+        "out_height": out_height,
+        "fmt": "json",
+    }
+    if time_start:
+        params["time_start"] = time_start
+    if time_end:
+        params["time_end"] = time_end
+    if channels:
+        params["channels"] = channels
+
+    with _client(api_url) as client:
+        resp = client.get("/v1/cube/window-geo", params=params)
+        resp.raise_for_status()
+    typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
+
+
 if __name__ == "__main__":
     app()
-

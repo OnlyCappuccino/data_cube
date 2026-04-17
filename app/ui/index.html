@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>语义 Data Cube 控制台</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --panel: #111827;
+        --card: #1f2937;
+        --text: #e5e7eb;
+        --muted: #94a3b8;
+        --ok: #10b981;
+        --run: #f59e0b;
+        --fail: #ef4444;
+        --btn: #0ea5e9;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        background: radial-gradient(circle at top right, #1e3a8a 0%, var(--bg) 46%);
+        color: var(--text);
+      }
+      .wrap { max-width: 1200px; margin: 0 auto; padding: 20px; }
+      h1 { margin: 0 0 16px; font-size: 24px; }
+      .grid { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
+      .panel {
+        background: rgba(17, 24, 39, 0.9);
+        border: 1px solid #334155;
+        border-radius: 12px;
+        padding: 14px;
+      }
+      .panel h2 { margin: 0 0 10px; font-size: 18px; }
+      .row { margin-bottom: 10px; }
+      .row-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+      input, textarea {
+        width: 100%;
+        background: #0b1222;
+        border: 1px solid #334155;
+        color: var(--text);
+        border-radius: 8px;
+        padding: 9px;
+      }
+      textarea { min-height: 80px; resize: vertical; }
+      button {
+        border: none;
+        border-radius: 8px;
+        background: linear-gradient(90deg, #0284c7, var(--btn));
+        color: #fff;
+        font-weight: 600;
+        padding: 10px 14px;
+        cursor: pointer;
+      }
+      .status {
+        display: inline-block;
+        font-size: 12px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        margin-left: 8px;
+      }
+      .pending, .running { background: rgba(245, 158, 11, 0.2); color: var(--run); }
+      .completed { background: rgba(16, 185, 129, 0.2); color: var(--ok); }
+      .failed { background: rgba(239, 68, 68, 0.2); color: var(--fail); }
+      .cards {
+        margin-top: 14px;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 12px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid #334155;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .thumb {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        object-fit: cover;
+        background: #0b1222;
+      }
+      .meta { padding: 9px; font-size: 12px; color: var(--muted); }
+      pre {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-size: 12px;
+        background: #0b1222;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        padding: 10px;
+      }
+      @media (max-width: 900px) {
+        .grid { grid-template-columns: 1fr; }
+        .row-grid { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>语义 Data Cube 实时控制台</h1>
+      <div class="grid">
+        <section class="panel">
+          <h2>创建入库任务</h2>
+          <div class="row">
+            <label for="manifest">Manifest 路径（容器内路径）</label>
+            <input id="manifest" value="/data/samples/manifest.json" />
+          </div>
+          <button id="submit-ingest">提交入库</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>入库任务：</strong>
+            <span id="ingest-id">-</span>
+            <span id="ingest-status" class="status pending">空闲</span>
+          </div>
+          <pre id="ingest-json">等待任务中...</pre>
+        </section>
+
+        <section class="panel">
+          <h2>创建查询任务</h2>
+          <div class="row">
+            <label for="query">查询文本</label>
+            <textarea id="query">城市内涝水淹建筑，排除云和阴影</textarea>
+          </div>
+          <div class="row">
+            <label for="topk">返回数量 Top-K</label>
+            <input id="topk" type="number" min="1" max="100" value="5" />
+          </div>
+          <button id="submit-query">提交查询</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>查询任务：</strong>
+            <span id="query-id">-</span>
+            <span id="query-status" class="status pending">空闲</span>
+          </div>
+          <pre id="query-json">等待任务中...</pre>
+        </section>
+      </div>
+
+      <section class="panel" style="margin-top: 16px;">
+        <h2>查询结果预览</h2>
+        <div id="result-cards" class="cards"></div>
+      </section>
+
+      <section class="panel" style="margin-top: 16px;">
+        <h2>地理窗口预览（bbox + CRS）</h2>
+        <div class="row">
+          <label for="geo-bbox">BBox (minx,miny,maxx,maxy)</label>
+          <input id="geo-bbox" value="116.30,39.90,116.32,39.91" />
+        </div>
+        <div class="row-grid">
+          <div class="row">
+            <label for="geo-crs">CRS</label>
+            <input id="geo-crs" value="EPSG:4326" />
+          </div>
+          <div class="row">
+            <label for="geo-channels">通道（可选，例如 0,1,2）</label>
+            <input id="geo-channels" value="" />
+          </div>
+          <div class="row">
+            <label for="geo-width">输出宽度</label>
+            <input id="geo-width" type="number" min="1" max="4096" value="256" />
+          </div>
+          <div class="row">
+            <label for="geo-height">输出高度</label>
+            <input id="geo-height" type="number" min="1" max="4096" value="256" />
+          </div>
+          <div class="row">
+            <label for="geo-time-start">开始时间（可选）</label>
+            <input id="geo-time-start" value="" placeholder="2024-06-01T00:00:00Z" />
+          </div>
+          <div class="row">
+            <label for="geo-time-end">结束时间（可选）</label>
+            <input id="geo-time-end" value="" placeholder="2024-06-30T23:59:59Z" />
+          </div>
+          <div class="row">
+            <label for="geo-t-index">时间切片索引</label>
+            <input id="geo-t-index" type="number" min="0" value="0" />
+          </div>
+        </div>
+        <button id="submit-geo-window">查询地理窗口</button>
+        <div class="cards" style="grid-template-columns: minmax(240px, 360px) 1fr; margin-top: 12px;">
+          <div class="card">
+            <img id="geo-window-img" class="thumb" alt="geo-window-preview" />
+            <div class="meta">渲染来源：<code>/v1/cube/window-geo-preview</code></div>
+          </div>
+          <pre id="geo-window-json">等待地理窗口查询中...</pre>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      const ingestIdEl = document.getElementById("ingest-id");
+      const ingestStatusEl = document.getElementById("ingest-status");
+      const ingestJsonEl = document.getElementById("ingest-json");
+
+      const queryIdEl = document.getElementById("query-id");
+      const queryStatusEl = document.getElementById("query-status");
+      const queryJsonEl = document.getElementById("query-json");
+      const resultCardsEl = document.getElementById("result-cards");
+      const geoWindowJsonEl = document.getElementById("geo-window-json");
+      const geoWindowImgEl = document.getElementById("geo-window-img");
+
+      const polls = new Map();
+      const statusTextMap = {
+        idle: "空闲",
+        pending: "排队中",
+        running: "运行中",
+        completed: "已完成",
+        failed: "失败",
+      };
+
+      function setStatus(el, status) {
+        el.textContent = statusTextMap[status] || status;
+        el.className = "status " + status;
+      }
+
+      function pretty(obj) {
+        return JSON.stringify(obj, null, 2);
+      }
+
+      function stopPoll(taskId) {
+        const h = polls.get(taskId);
+        if (h) clearInterval(h);
+        polls.delete(taskId);
+      }
+
+      function renderQueryCards(results) {
+        resultCardsEl.innerHTML = "";
+        if (!Array.isArray(results) || results.length === 0) {
+          resultCardsEl.innerHTML = "<div class='meta'>暂无结果</div>";
+          return;
+        }
+        for (const row of results) {
+          const card = document.createElement("article");
+          card.className = "card";
+          const img = document.createElement("img");
+          img.className = "thumb";
+          img.alt = row.patch_id || "preview";
+          img.src = row.cube_preview_url || row.preview_url || "";
+          img.referrerPolicy = "no-referrer";
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          const score = typeof row.score === "number" ? row.score.toFixed(4) : "-";
+          meta.innerHTML =
+            "<div><strong>" + (row.patch_id || "-") + "</strong></div>" +
+            "<div>得分: " + score + "</div>" +
+            "<div style='margin-top:4px;word-break:break-all;'>" + (row.image_uri || "-") + "</div>" +
+            "<div style='margin-top:6px;'>" +
+            (row.cube_meta_url ? "<a href='" + row.cube_meta_url + "' target='_blank' style='color:#7dd3fc;'>cube 元数据</a>" : "") +
+            (row.cube_array_url ? " | <a href='" + row.cube_array_url + "' target='_blank' style='color:#7dd3fc;'>cube 数组</a>" : "") +
+            "</div>";
+          card.appendChild(img);
+          card.appendChild(meta);
+          resultCardsEl.appendChild(card);
+        }
+      }
+
+      async function fetchTask(taskId, kind) {
+        const res = await fetch("/v1/tasks/" + encodeURIComponent(taskId));
+        if (!res.ok) {
+          throw new Error("任务获取失败: " + res.status);
+        }
+        const data = await res.json();
+        if (kind === "ingest") {
+          setStatus(ingestStatusEl, data.status);
+          ingestJsonEl.textContent = pretty(data);
+        } else {
+          setStatus(queryStatusEl, data.status);
+          queryJsonEl.textContent = pretty(data);
+          if (data.status === "completed" && data.result && data.result.results) {
+            renderQueryCards(data.result.results);
+          }
+        }
+        if (data.status === "completed" || data.status === "failed") {
+          stopPoll(taskId);
+        }
+      }
+
+      function startPolling(taskId, kind) {
+        stopPoll(taskId);
+        fetchTask(taskId, kind).catch(console.error);
+        const handle = setInterval(() => {
+          fetchTask(taskId, kind).catch(console.error);
+        }, 2000);
+        polls.set(taskId, handle);
+      }
+
+      document.getElementById("submit-ingest").addEventListener("click", async () => {
+        const manifestPath = document.getElementById("manifest").value.trim();
+        const res = await fetch("/v1/ingest", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ manifest_path: manifestPath }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          ingestJsonEl.textContent = pretty(data);
+          return;
+        }
+        ingestIdEl.textContent = data.task_id;
+        setStatus(ingestStatusEl, data.status);
+        startPolling(data.task_id, "ingest");
+      });
+
+      document.getElementById("submit-query").addEventListener("click", async () => {
+        const text = document.getElementById("query").value.trim();
+        const topK = Number(document.getElementById("topk").value || "5");
+        const res = await fetch("/v1/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query_text: text, top_k: topK }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          queryJsonEl.textContent = pretty(data);
+          return;
+        }
+        queryIdEl.textContent = data.task_id;
+        setStatus(queryStatusEl, data.status);
+        renderQueryCards([]);
+        startPolling(data.task_id, "query");
+      });
+
+      document.getElementById("submit-geo-window").addEventListener("click", async () => {
+        const params = new URLSearchParams({
+          bbox: document.getElementById("geo-bbox").value.trim(),
+          crs: document.getElementById("geo-crs").value.trim() || "EPSG:4326",
+          out_width: String(Number(document.getElementById("geo-width").value || "256")),
+          out_height: String(Number(document.getElementById("geo-height").value || "256")),
+          fmt: "json",
+        });
+        const timeStart = document.getElementById("geo-time-start").value.trim();
+        const timeEnd = document.getElementById("geo-time-end").value.trim();
+        const channels = document.getElementById("geo-channels").value.trim();
+        const tIndex = String(Number(document.getElementById("geo-t-index").value || "0"));
+
+        if (timeStart) params.set("time_start", timeStart);
+        if (timeEnd) params.set("time_end", timeEnd);
+        if (channels) params.set("channels", channels);
+
+        const queryUrl = "/v1/cube/window-geo?" + params.toString();
+        const res = await fetch(queryUrl);
+        const data = await res.json();
+        geoWindowJsonEl.textContent = pretty(data);
+        if (!res.ok) {
+          geoWindowImgEl.removeAttribute("src");
+          return;
+        }
+
+        const previewParams = new URLSearchParams(params);
+        previewParams.delete("fmt");
+        previewParams.set("t_index", tIndex);
+        previewParams.set("_", String(Date.now()));
+        geoWindowImgEl.src = "/v1/cube/window-geo-preview?" + previewParams.toString();
+      });
+    </script>
+  </body>
+</html>

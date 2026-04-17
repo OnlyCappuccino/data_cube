@@ -13,6 +13,8 @@ runtime/*.db-shm
 runtime/*.db-wal
 runtime/
 data/remote_cache/
+data/
+tests/
 dist/
 build/
 *.egg-info/

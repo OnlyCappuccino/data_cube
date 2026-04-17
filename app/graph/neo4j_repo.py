@@ -5,7 +5,7 @@ from typing import Any
 
 from neo4j import GraphDatabase
 
-from app.domain import CandidatePatch, PatchRecord
+from app.domain import CandidatePatch, PatchRecord, SemanticAtomMatch
 
 
 class Neo4jGraphRepository:
@@ -33,15 +33,34 @@ class Neo4jGraphRepository:
                 }
                 """
             )
+            session.run(
+                """
+                CREATE VECTOR INDEX atom_embedding_index IF NOT EXISTS
+                FOR (a:SemanticAtom) ON (a.embedding)
+                OPTIONS {
+                  indexConfig: {
+                    `vector.dimensions`: 512,
+                    `vector.similarity_function`: 'cosine'
+                  }
+                }
+                """
+            )
 
     def upsert_patch(self, patch: PatchRecord) -> None:
+        atoms = [
+            {
+                "name": atom_name,
+                "embedding": patch.atom_embeddings.get(atom_name),
+            }
+            for atom_name in patch.atoms
+        ]
         params = {
             "patch_id": patch.patch_id,
             "image_uri": patch.image_uri,
             "tensor_uri": patch.tensor_uri,
             "metadata_json": json.dumps(patch.metadata, ensure_ascii=False),
             "embedding": patch.embedding,
-            "atoms": patch.atoms,
+            "atoms": atoms,
         }
         query = """
         MERGE (p:Patch {patch_id: $patch_id})
@@ -53,8 +72,12 @@ class Neo4jGraphRepository:
         OPTIONAL MATCH (p)-[r:HAS_ATOM]->(:SemanticAtom)
         DELETE r
         WITH p
-        UNWIND $atoms AS atom_name
-            MERGE (a:SemanticAtom {name: atom_name})
+        UNWIND $atoms AS atom
+            MERGE (a:SemanticAtom {name: atom.name})
+            SET a.embedding = CASE
+                WHEN atom.embedding IS NULL THEN a.embedding
+                ELSE atom.embedding
+            END
             MERGE (p)-[:HAS_ATOM]->(a)
         """
         with self._driver.session(database=self._database) as session:
@@ -66,10 +89,39 @@ class Neo4jGraphRepository:
             records = list(session.run(query))
         return {r["name"] for r in records if r["name"]}
 
+    def search_similar_atoms(
+        self,
+        query_embedding: list[float],
+        limit: int,
+        min_score: float,
+    ) -> list[SemanticAtomMatch]:
+        query = """
+        CALL db.index.vector.queryNodes('atom_embedding_index', $limit, $query_embedding)
+        YIELD node, score
+        WHERE score >= $min_score
+        RETURN node.name AS atom_name, score
+        ORDER BY score DESC
+        """
+        params = {
+            "query_embedding": query_embedding,
+            "limit": limit,
+            "min_score": min_score,
+        }
+        with self._driver.session(database=self._database) as session:
+            rows = list(session.run(query, params))
+        return [
+            SemanticAtomMatch(
+                atom_name=row["atom_name"],
+                score=float(row["score"]),
+            )
+            for row in rows
+            if row["atom_name"]
+        ]
+
     def query_candidates(
         self,
-        required_atoms: list[str],
-        excluded_atoms: list[str],
+        required_atom_groups: list[list[str]],
+        excluded_atom_groups: list[list[str]],
         query_embedding: list[float],
         prefetch_limit: int,
         limit: int,
@@ -80,11 +132,13 @@ class Neo4jGraphRepository:
         CALL db.index.vector.queryNodes('patch_embedding_index', $prefetch, $query_embedding)
         YIELD node, score
         WITH node AS p, score
-        WHERE all(atom IN $required_atoms WHERE EXISTS {
-            MATCH (p)-[:HAS_ATOM]->(:SemanticAtom {name: atom})
+        WHERE all(group IN $required_atom_groups WHERE EXISTS {
+            MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
+            WHERE a.name IN group
         })
-        AND none(atom IN $excluded_atoms WHERE EXISTS {
-            MATCH (p)-[:HAS_ATOM]->(:SemanticAtom {name: atom})
+        AND none(group IN $excluded_atom_groups WHERE EXISTS {
+            MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
+            WHERE a.name IN group
         })
         OPTIONAL MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
         RETURN p.patch_id AS patch_id,
@@ -97,8 +151,8 @@ class Neo4jGraphRepository:
         LIMIT $limit
         """
         params: dict[str, Any] = {
-            "required_atoms": required_atoms,
-            "excluded_atoms": excluded_atoms,
+            "required_atom_groups": required_atom_groups,
+            "excluded_atom_groups": excluded_atom_groups,
             "query_embedding": query_embedding,
             "prefetch": max(prefetch_limit, limit),
             "limit": limit,
@@ -125,4 +179,3 @@ class Neo4jGraphRepository:
 
     def close(self) -> None:
         self._driver.close()
-

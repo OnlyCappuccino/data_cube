@@ -10,6 +10,14 @@ def test_decompose_flood_building_with_exclusions():
 
 
 def test_clip_embedding_has_fixed_dimension():
-    vec = clip_embed_text("flooded buildings")
+    vec = clip_embed_text("water_body")
     assert len(vec) == 512
+    assert vec == clip_embed_text("water_body")
 
+
+def test_clip_embedding_is_stable_for_semantic_atom_terms():
+    water_vec = clip_embed_text("water_body")
+    flood_vec = clip_embed_text("flood")
+    assert len(water_vec) == 512
+    assert len(flood_vec) == 512
+    assert water_vec != flood_vec

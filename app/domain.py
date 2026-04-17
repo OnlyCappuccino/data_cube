@@ -34,6 +34,7 @@ class PatchRecord:
     metadata: dict[str, Any]
     embedding: list[float]
     atoms: list[str]
+    atom_embeddings: dict[str, list[float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -46,3 +47,8 @@ class CandidatePatch:
     atoms: list[str]
     vector_score: float | None = None
 
+
+@dataclass
+class SemanticAtomMatch:
+    atom_name: str
+    score: float

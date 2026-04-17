@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from app.domain import CandidatePatch, PatchRecord
+from app.domain import CandidatePatch, PatchRecord, SemanticAtomMatch
 
 
 class GraphRepository(Protocol):
@@ -12,10 +12,17 @@ class GraphRepository(Protocol):
 
     def get_known_atoms(self) -> set[str]: ...
 
+    def search_similar_atoms(
+        self,
+        query_embedding: list[float],
+        limit: int,
+        min_score: float,
+    ) -> list[SemanticAtomMatch]: ...
+
     def query_candidates(
         self,
-        required_atoms: list[str],
-        excluded_atoms: list[str],
+        required_atom_groups: list[list[str]],
+        excluded_atom_groups: list[list[str]],
         query_embedding: list[float],
         prefetch_limit: int,
         limit: int,
@@ -23,4 +30,3 @@ class GraphRepository(Protocol):
     ) -> list[CandidatePatch]: ...
 
     def close(self) -> None: ...
-

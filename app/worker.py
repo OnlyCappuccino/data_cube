@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.config import get_settings
 from app.db.task_store import TaskStore
 from app.graph.factory import create_graph_repository
+from app.services.data_cube_store import LocalDataCubeStore
 from app.services.ingest_service import IngestService
 from app.services.model_gateway_client import HttpModelGatewayClient, LocalModelGatewayClient
 from app.services.query_service import QueryService
@@ -13,6 +14,11 @@ def main() -> None:
     settings = get_settings()
     task_store = TaskStore(settings.task_db_path)
     graph_repository = create_graph_repository(settings)
+    cube_store = LocalDataCubeStore(
+        cube_store_path=settings.cube_store_path,
+        data_root=settings.data_root,
+        cube_crs=settings.cube_crs,
+    )
 
     if settings.model_gateway_mode.lower() == "local":
         model_gateway = LocalModelGatewayClient()
@@ -23,11 +29,14 @@ def main() -> None:
         graph_repository=graph_repository,
         model_gateway=model_gateway,
         task_store=task_store,
+        cube_store=cube_store,
     )
     query_service = QueryService(
         graph_repository=graph_repository,
         model_gateway=model_gateway,
         prefetch_limit=settings.query_prefetch_limit,
+        atom_similarity_top_k=settings.atom_alignment_top_k,
+        atom_similarity_threshold=settings.atom_alignment_score_threshold,
     )
 
     runner = WorkerRunner(
@@ -44,4 +53,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

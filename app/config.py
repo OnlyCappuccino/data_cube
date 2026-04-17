@@ -9,6 +9,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         protected_namespaces=(),
+        extra="ignore",
     )
 
     app_name: str = "Semantic Data Cube"
@@ -26,6 +27,11 @@ class Settings(BaseSettings):
 
     query_default_top_k: int = 10
     query_prefetch_limit: int = 200
+    atom_alignment_top_k: int = 3
+    atom_alignment_score_threshold: float = 0.2
+    data_root: str = "./data"
+    cube_store_path: str = "./runtime/cube.zarr"
+    cube_crs: str = "EPSG:4326"
 
     def ensure_dirs(self) -> None:
         db_parent = Path(self.task_db_path).resolve().parent

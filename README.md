@@ -3,8 +3,9 @@
 本仓库实现了一个面向生产形态的语义 Data Cube 原型，核心能力包括：
 
 - 异步入库链路：由 manifest 驱动，将样本索引到图谱控制面。
-- 异步查询链路：任务解构 -> 图谱硬过滤 -> CLIP 重排 -> 返回 UUID。
+- 异步查询链路：任务解构 -> CLIP 文本向量对齐原子语义节点 -> 图谱硬过滤 -> CLIP 重排 -> 返回 UUID。
 - 控制面与数据面解耦：物理张量数据保留在 `npy/zarr`，语义与检索逻辑落在 Neo4j。
+- 真实 Data Cube：入库时将样本写入本地 Zarr 立方体，支持按 `patch_id` 读取数组与预览。
 
 ## 架构说明
 
@@ -13,16 +14,22 @@
   - `GET /v1/ingest/{job_id}`：查询入库任务状态与结果。
   - `POST /v1/query`：创建异步查询任务。
   - `GET /v1/query/{request_id}`：查询检索任务状态与结果。
+  - `GET /v1/cube/{patch_id}/meta`：读取 patch 在 Data Cube 中的元信息。
+  - `GET /v1/cube/{patch_id}/array`：下载 patch 的 `.npy` 数组（可 `fmt=json`）。
+  - `GET /v1/cube/{patch_id}/preview`：返回 patch 快速预览图（PNG）。
+  - `GET /v1/cube/window`：按时空窗口返回 `T,X,Y,C` 切片（`fmt=npy|json`）。
+  - `GET /v1/cube/window-geo`：按真实地理 `bbox + crs` 返回 `T,X,Y,C` 切片（`fmt=npy|json`）。
+  - `GET /v1/cube/window-geo-preview`：按真实地理窗口直接返回预览 PNG（可选 `t_index`）。
 - `worker` 服务：
   - 从 SQLite 任务队列轮询待处理任务。
   - 执行入库/查询主流程。
 - `model-gateway` 服务：
-  - `MM-Text`：任务解构模拟（对应 LLM 职责）。
-  - `MM-Vision`：原子语义提取模拟（对应 VLM 职责）。
-  - `CLIP`：图像/文本向量生成模拟。
+  - `MM-Text`：任务解构（可接真实本地多模态模型）。
+  - `MM-Vision`：原子语义提取（可接真实本地多模态模型）。
+  - `CLIP`：图像/文本向量生成（可接真实本地 CLIP 服务）。
 - `neo4j`：
-  - 存储语义图谱节点关系和 patch embedding。
-  - 使用原生向量索引（`patch_embedding_index`）。
+  - 存储语义图谱节点关系、`Patch.embedding` 与 `SemanticAtom.embedding`。
+  - 使用原生向量索引（`patch_embedding_index`、`atom_embedding_index`）。
 
 ## 快速开始（Docker Compose）
 
@@ -36,6 +43,14 @@ docker compose up --build -d
 curl http://localhost:8000/healthz
 curl http://localhost:8010/healthz
 ```
+
+打开实时任务面板（提交任务 + 自动轮询进度 + 结果图预览）：
+
+```bash
+http://localhost:8000/ui
+```
+
+网页里还提供了 `Geo Window Preview (bbox + CRS)` 区域，可直接输入 `bbox/crs/time`，点击后实时看到地理窗口预览图与返回元数据。
 
 创建入库任务：
 
@@ -61,6 +76,12 @@ curl -X POST http://localhost:8000/v1/query \
 python -m pip install -e ".[dev]"
 ```
 
+如果要在本机直接跑真实 RemoteCLIP，请安装机器学习依赖：
+
+```bash
+python -m pip install -e ".[dev,ml]"
+```
+
 启动模型网关：
 
 ```bash
@@ -84,7 +105,58 @@ CLI 示例：
 ```bash
 python -m app.cli ingest --manifest ./data/samples/manifest.json
 python -m app.cli query --text "城市内涝水淹建筑，去除云层阴影" --top-k 5
+python -m app.cli cube-window --x-min 0 --y-min 0 --x-max 512 --y-max 512 --time-start 2024-06-01T00:00:00Z --time-end 2024-06-30T23:59:59Z
+python -m app.cli cube-window-geo --bbox "116.30,39.85,116.55,40.00" --crs EPSG:4326 --out-width 512 --out-height 512 --time-start 2024-06-01T00:00:00Z --time-end 2024-06-30T23:59:59Z
 ```
+
+## 真实本地模型配置
+
+1. 复制配置模板：
+
+```bash
+cp .env.example .env
+```
+
+2. 打开 `.env`，至少配置这些字段：
+- `MODEL_GATEWAY_BACKEND=real_local`
+- `MM_TEXT_BASE_URL`、`MM_TEXT_MODEL`（任务解构模型，OpenAI 兼容 `/v1/chat/completions`）
+- `MM_VISION_BASE_URL`、`MM_VISION_MODEL`（视觉语义提取模型，OpenAI 兼容 `/v1/chat/completions`，支持 `image_url`）
+- `CLIP_BACKEND=remoteclip_local`
+- `CLIP_PROCESSOR_ID=openai/clip-vit-base-patch32`
+- `CLIP_MODEL_ID=/runtime/models/remoteclip`（推荐本地目录，目录内需包含 `config.json` 和 `model.safetensors`）
+- `CLIP_DEVICE=auto`（可改成 `cpu` 或 `cuda`）
+- `CLIP_EMBEDDING_DIM=512`
+- `CLIP_CACHE_DIR=/runtime/hf-cache`（建议保留，用于缓存 HuggingFace/RemoteCLIP 权重）
+- `CLIP_PREWARM_ON_STARTUP=true`（建议保留，容器启动时预热 CLIP）
+- `HF_HUB_DISABLE_XET=1`（建议保留，避免部分网络环境下 Xet/CAS 分片下载卡在 416）
+
+3. 启动服务：
+
+```bash
+docker compose up --build -d
+```
+
+4. 检查模型网关是否已切到真实后端：
+
+```bash
+curl http://localhost:8010/healthz
+```
+
+返回中 `backend` 应为 `real_local`。
+
+如果开启了启动预热，返回中 `clip_status` 应为 `ready`。
+若预热失败，`model-gateway` 仍会启动，`/healthz` 中会返回 `clip_status=failed` 与 `clip_error` 便于排查。
+
+`remoteclip_local` 当前按 OpenCLIP 兼容格式加载 RemoteCLIP 权重。推荐先将模型下载到本地目录，再通过 `./runtime:/runtime` 挂载给容器使用，这样后续重启不会重复下载。
+预热期间会在 `model-gateway` 日志里打印 `CLIP prewarm cache: X MB (+Y MB)`，可用来观察下载进度。
+
+如果你通过网页查看结果图，请确保 `DATA_ROOT=/data`（默认即是），并在 `manifest` 中使用容器内路径（例如 `/data/ES_TEST_RAW_01__visual.tif`）。
+
+Data Cube 真实存储使用 `CUBE_STORE_PATH`（默认 `/runtime/cube.zarr`）。
+
+当 `CLIP_BACKEND=http` 时，CLIP 服务返回格式要求：
+- `{"embedding":[...]}`
+- 或 OpenAI 风格 `{"data":[{"embedding":[...]}]}`
 
 ## Manifest 示例
 
@@ -104,6 +176,30 @@ python -m app.cli query --text "城市内涝水淹建筑，去除云层阴影" -
     }
   ]
 }
+```
+
+建议在 `metadata` 中补充时空索引字段，以启用窗口检索：
+- `timestamp`：ISO8601（例如 `2024-06-01T03:00:00Z`）
+- `x` / `y`：patch 左上角在统一网格中的像素坐标（整数）
+- `bbox`：真实地理范围 `[minx,miny,maxx,maxy]`
+- `crs`：patch 所在坐标系（例如 `EPSG:4326`）
+
+窗口检索示例：
+
+```bash
+curl "http://localhost:8000/v1/cube/window?x_min=0&y_min=0&x_max=512&y_max=512&time_start=2024-06-01T00:00:00Z&time_end=2024-06-30T23:59:59Z&fmt=json"
+```
+
+地理窗口检索示例：
+
+```bash
+curl "http://localhost:8000/v1/cube/window-geo?bbox=116.30,39.85,116.55,40.00&crs=EPSG:4326&out_width=512&out_height=512&time_start=2024-06-01T00:00:00Z&time_end=2024-06-30T23:59:59Z&fmt=json"
+```
+
+地理窗口预览图示例：
+
+```bash
+curl "http://localhost:8000/v1/cube/window-geo-preview?bbox=116.30,39.85,116.55,40.00&crs=EPSG:4326&out_width=512&out_height=512&t_index=0&time_start=2024-06-01T00:00:00Z&time_end=2024-06-30T23:59:59Z" -o geo_window.png
 ```
 
 ## 测试

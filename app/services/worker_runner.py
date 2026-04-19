@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 from app.db.task_store import TaskStore
+from app.services.delete_service import DeleteService
 from app.services.ingest_service import IngestService
 from app.services.model_gateway_client import RetryableModelError
 from app.services.query_service import QueryService
@@ -15,11 +16,13 @@ class WorkerRunner:
         task_store: TaskStore,
         ingest_service: IngestService,
         query_service: QueryService,
+        delete_service: DeleteService | None = None,
         poll_interval_seconds: float = 1.0,
     ) -> None:
         self.task_store = task_store
         self.ingest_service = ingest_service
         self.query_service = query_service
+        self.delete_service = delete_service
         self.poll_interval_seconds = poll_interval_seconds
         self._stopped = False
 
@@ -58,5 +61,11 @@ class WorkerRunner:
                 top_k=int(payload.get("top_k", 10)),
                 filters=payload.get("filters") or {},
             )
+        if task_type == "delete_patch":
+            if self.delete_service is None:
+                raise ValueError("Delete service is not configured in worker.")
+            return self.delete_service.delete_patch(
+                patch_id=str(payload["patch_id"]),
+                delete_orphan_atoms=bool(payload.get("delete_orphan_atoms", True)),
+            )
         raise ValueError(f"Unknown task type: {task_type}")
-

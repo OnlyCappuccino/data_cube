@@ -6,6 +6,7 @@
 - 异步查询链路：任务解构 -> CLIP 文本向量对齐原子语义节点 -> 图谱硬过滤 -> CLIP 重排 -> 返回 UUID。
 - 控制面与数据面解耦：物理张量数据保留在 `npy/zarr`，语义与检索逻辑落在 Neo4j。
 - 真实 Data Cube：入库时将样本写入本地 Zarr 立方体，支持按 `patch_id` 读取数组与预览。
+- 入库三阶段处理：`ARD/去云 -> 时空 gridding -> Zarr + STAC 索引`。
 
 ## 架构说明
 
@@ -23,6 +24,11 @@
 - `worker` 服务：
   - 从 SQLite 任务队列轮询待处理任务。
   - 执行入库/查询主流程。
+  - 入库内部按三阶段执行：
+    - `ARD`：反射率归一化（`INGEST_REFLECTANCE_SCALE`）并记录处理报告。
+    - `去云`：优先使用显式云掩膜（`cloud_mask_uri`）或 SCL 分类图（`scl_uri`）。
+    - `Gridding`：基于 rasterio 重投影到 `CUBE_CRS`，支持固定输出网格或按分辨率重采样，并按 `day/month` 时间切片。
+    - `格式与索引`：写入 Zarr patch，并写入本地 STAC-like 目录索引。
 - `model-gateway` 服务：
   - `MM-Text`：任务解构（可接真实本地多模态模型）。
   - `MM-Vision`：原子语义提取（可接真实本地多模态模型）。
@@ -153,10 +159,30 @@ curl http://localhost:8010/healthz
 如果你通过网页查看结果图，请确保 `DATA_ROOT=/data`（默认即是），并在 `manifest` 中使用容器内路径（例如 `/data/ES_TEST_RAW_01__visual.tif`）。
 
 Data Cube 真实存储使用 `CUBE_STORE_PATH`（默认 `/runtime/cube.zarr`）。
+STAC 索引输出使用 `STAC_CATALOG_PATH`（默认 `/runtime/stac_catalog.json`）。
+
+入库流水线相关配置：
+- `INGEST_PIPELINE_PROFILE=production|compatible`
+- `INGEST_STRICT_GEOSPATIAL_INPUTS=true|false`
+- `INGEST_REQUIRE_CLOUD_MASK=true|false`
+- `INGEST_ENABLE_ARD=true|false`
+- `INGEST_REFLECTANCE_SCALE=10000`
+- `INGEST_ENABLE_CLOUD_MASK=true|false`
+- `INGEST_CLOUD_BRIGHTNESS_THRESHOLD=0.8`
+- `INGEST_CLOUD_WHITENESS_THRESHOLD=0.08`
+- `INGEST_GRID_TARGET_WIDTH=0`（`0` 表示不强制重采样）
+- `INGEST_GRID_TARGET_HEIGHT=0`
+- `INGEST_TARGET_RESOLUTION=0`（`0` 表示由数据自动推导）
+- `INGEST_RESAMPLING=bilinear|nearest|cubic|average`
+- `INGEST_TIME_BUCKET=none|day|month`
 
 当 `CLIP_BACKEND=http` 时，CLIP 服务返回格式要求：
 - `{"embedding":[...]}`
 - 或 OpenAI 风格 `{"data":[{"embedding":[...]}]}`
+
+入库任务结果会包含：
+- `pipeline_reports`：每个 patch 的三阶段处理报告。
+- `stac_items`：写入的 STAC item 信息。
 
 ## Manifest 示例
 
@@ -183,6 +209,8 @@ Data Cube 真实存储使用 `CUBE_STORE_PATH`（默认 `/runtime/cube.zarr`）�
 - `x` / `y`：patch 左上角在统一网格中的像素坐标（整数）
 - `bbox`：真实地理范围 `[minx,miny,maxx,maxy]`
 - `crs`：patch 所在坐标系（例如 `EPSG:4326`）
+- `cloud_mask_uri`：显式云掩膜路径（推荐，0=有效，非0=云/无效）
+- `scl_uri`：Sentinel-2 SCL 分类图路径（可替代 `cloud_mask_uri`）
 
 窗口检索示例：
 

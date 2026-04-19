@@ -16,6 +16,15 @@ import httpx
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.domain import AtomRelation
+from app.services.semantic_graph import (
+    canonicalize_atom,
+    canonicalize_atoms,
+    canonicalize_relation,
+    dedupe_relations,
+    parse_relation_constraints_from_query_text,
+)
+
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -66,6 +75,11 @@ class ExtractOutput(BaseModel):
     reasoning: dict[str, Any] = Field(default_factory=dict)
 
 
+class RelationExtractOutput(BaseModel):
+    relations: list[dict[str, Any]] = Field(default_factory=list)
+    reasoning: dict[str, Any] = Field(default_factory=dict)
+
+
 class RemoteClipRuntime:
     def __init__(self, torch_module, processor, tokenizer, model, device: str):
         self.torch = torch_module
@@ -87,7 +101,9 @@ class RealModelGatewayBackend:
     def decompose_task(self, text: str) -> dict[str, Any]:
         prompt = (
             "You are a geospatial semantic parser. Return JSON only with keys: "
-            "required_atoms (string[]), excluded_atoms (string[]), reasoning (object). "
+            "required_atoms (string[]), excluded_atoms (string[]), "
+            "required_relations (object[]), excluded_relations (object[]), reasoning (object). "
+            "Relation object keys: source_atom, relation, target_atom, confidence (optional). "
             "Atoms must be concise snake_case semantic tags."
         )
         payload = self._call_chat_completion(
@@ -102,14 +118,33 @@ class RealModelGatewayBackend:
         )
         raw_content = self._extract_chat_content(payload)
         parsed = self._parse_json_content(raw_content)
+        required_atoms, dropped_required = canonicalize_atoms(
+            [self._normalize_atom(x) for x in parsed.get("required_atoms", [])]
+        )
+        excluded_atoms, dropped_excluded = canonicalize_atoms(
+            [self._normalize_atom(x) for x in parsed.get("excluded_atoms", [])]
+        )
+
+        required_relations = self._normalize_relation_items(parsed.get("required_relations"), provenance="mm_text")
+        excluded_relations = self._normalize_relation_items(parsed.get("excluded_relations"), provenance="mm_text")
+        if not required_relations:
+            required_relations = parse_relation_constraints_from_query_text(text)
+
         output = DecomposeOutput.model_validate(
             {
-                "required_atoms": [self._normalize_atom(x) for x in parsed.get("required_atoms", [])],
-                "excluded_atoms": [self._normalize_atom(x) for x in parsed.get("excluded_atoms", [])],
-                "reasoning": parsed.get("reasoning", {}),
+                "required_atoms": required_atoms,
+                "excluded_atoms": excluded_atoms,
+                "reasoning": {
+                    **(parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {}),
+                    "dropped_required_atoms": dropped_required,
+                    "dropped_excluded_atoms": dropped_excluded,
+                },
             }
         )
-        return output.model_dump()
+        result = output.model_dump()
+        result["required_relations"] = [self._relation_to_payload(item) for item in required_relations]
+        result["excluded_relations"] = [self._relation_to_payload(item) for item in excluded_relations]
+        return result
 
     def extract_atomic_semantics(
         self,
@@ -145,10 +180,58 @@ class RealModelGatewayBackend:
         )
         raw_content = self._extract_chat_content(payload)
         parsed = self._parse_json_content(raw_content)
+        canonical_atoms, dropped = canonicalize_atoms(
+            [self._normalize_atom(x) for x in parsed.get("atoms", [])]
+        )
         output = ExtractOutput.model_validate(
             {
-                "atoms": [self._normalize_atom(x) for x in parsed.get("atoms", [])],
-                "reasoning": parsed.get("reasoning", {}),
+                "atoms": canonical_atoms,
+                "reasoning": {
+                    **(parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {}),
+                    "dropped_atoms": dropped,
+                },
+            }
+        )
+        return output.model_dump()
+
+    def extract_atom_relations(
+        self,
+        image_uri: str,
+        metadata: dict[str, Any],
+        atoms: list[str],
+    ) -> dict[str, Any]:
+        prompt = (
+            "You are a geospatial scene relation parser. Return JSON only with keys: "
+            "relations (object[]) and reasoning (object). "
+            "Each relation object must have source_atom, relation, target_atom, confidence(optional). "
+            "Use concise snake_case relation names like inundates, adjacent_to, overlaps, inside, contains, near."
+        )
+        image_url = self._to_image_data_url_if_local(image_uri)
+        metadata_text = json.dumps(metadata, ensure_ascii=False)
+        atoms_text = json.dumps(atoms, ensure_ascii=False)
+        payload = self._call_chat_completion(
+            base_url=self.settings.mm_vision_base_url,
+            api_key=self.settings.mm_vision_api_key,
+            model=self.settings.mm_vision_model,
+            timeout=self.settings.mm_vision_timeout_seconds,
+            messages=[
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"known_atoms={atoms_text}\nmetadata={metadata_text}"},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ],
+                },
+            ],
+        )
+        raw_content = self._extract_chat_content(payload)
+        parsed = self._parse_json_content(raw_content)
+        relations = self._normalize_relation_items(parsed.get("relations"), provenance="mm_vision")
+        output = RelationExtractOutput.model_validate(
+            {
+                "relations": [self._relation_to_payload(rel) for rel in relations],
+                "reasoning": parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {},
             }
         )
         return output.model_dump()
@@ -589,6 +672,39 @@ class RealModelGatewayBackend:
         text = re.sub(r"[^a-z0-9_]+", "_", text)
         text = re.sub(r"_+", "_", text).strip("_")
         return text
+
+    @staticmethod
+    def _relation_to_payload(item: AtomRelation) -> dict[str, Any]:
+        return {
+            "source_atom": item.source_atom,
+            "relation": item.relation,
+            "target_atom": item.target_atom,
+            "confidence": item.confidence,
+            "provenance": item.provenance,
+        }
+
+    def _normalize_relation_items(self, raw: Any, provenance: str) -> list[AtomRelation]:
+        if not isinstance(raw, list):
+            return []
+        out: list[AtomRelation] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            source = item.get("source_atom") or item.get("subject") or item.get("head")
+            relation = item.get("relation") or item.get("predicate")
+            target = item.get("target_atom") or item.get("object") or item.get("tail")
+            confidence_value = item.get("confidence")
+            confidence = float(confidence_value) if isinstance(confidence_value, (int, float)) else None
+            normalized = canonicalize_relation(
+                source_atom=canonicalize_atom(source) or source,
+                relation=relation,
+                target_atom=canonicalize_atom(target) or target,
+                confidence=confidence,
+                provenance=provenance,
+            )
+            if normalized is not None:
+                out.append(normalized)
+        return dedupe_relations(out)
 
     @staticmethod
     def _extract_embedding(payload: dict[str, Any]) -> list[float]:

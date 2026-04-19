@@ -23,7 +23,18 @@ class TaskRecord:
 class TaskSpec:
     required_atoms: list[str] = field(default_factory=list)
     excluded_atoms: list[str] = field(default_factory=list)
+    required_relations: list["AtomRelation"] = field(default_factory=list)
+    excluded_relations: list["AtomRelation"] = field(default_factory=list)
     reasoning: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AtomRelation:
+    source_atom: str
+    relation: str
+    target_atom: str
+    confidence: float | None = None
+    provenance: str | None = None
 
 
 @dataclass
@@ -35,6 +46,7 @@ class PatchRecord:
     embedding: list[float]
     atoms: list[str]
     atom_embeddings: dict[str, list[float]] = field(default_factory=dict)
+    atom_relations: list[AtomRelation] = field(default_factory=list)
 
 
 @dataclass
@@ -45,6 +57,7 @@ class CandidatePatch:
     metadata: dict[str, Any]
     embedding: list[float]
     atoms: list[str]
+    atom_relations: list[AtomRelation] = field(default_factory=list)
     vector_score: float | None = None
 
 

@@ -4,9 +4,12 @@ from app.config import get_settings
 from app.db.task_store import TaskStore
 from app.graph.factory import create_graph_repository
 from app.services.data_cube_store import LocalDataCubeStore
+from app.services.delete_service import DeleteService
 from app.services.ingest_service import IngestService
+from app.services.ingest_pipeline import IngestPipelineOptions, IngestPipelineProcessor
 from app.services.model_gateway_client import HttpModelGatewayClient, LocalModelGatewayClient
 from app.services.query_service import QueryService
+from app.services.stac_index import StacCatalogIndex
 from app.services.worker_runner import WorkerRunner
 
 
@@ -25,11 +28,33 @@ def main() -> None:
     else:
         model_gateway = HttpModelGatewayClient(settings.model_gateway_url)
 
+    ingest_pipeline = IngestPipelineProcessor(
+        IngestPipelineOptions(
+            profile=settings.ingest_pipeline_profile,
+            strict_geospatial_inputs=settings.ingest_strict_geospatial_inputs,
+            require_cloud_mask=settings.ingest_require_cloud_mask,
+            enable_ard=settings.ingest_enable_ard,
+            reflectance_scale=settings.ingest_reflectance_scale,
+            enable_cloud_mask=settings.ingest_enable_cloud_mask,
+            cloud_brightness_threshold=settings.ingest_cloud_brightness_threshold,
+            cloud_whiteness_threshold=settings.ingest_cloud_whiteness_threshold,
+            grid_target_width=settings.ingest_grid_target_width,
+            grid_target_height=settings.ingest_grid_target_height,
+            target_resolution=settings.ingest_target_resolution,
+            resampling=settings.ingest_resampling,
+            time_bucket=settings.ingest_time_bucket,
+            cube_crs=settings.cube_crs,
+        )
+    )
+    stac_index = StacCatalogIndex(settings.stac_catalog_path)
+
     ingest_service = IngestService(
         graph_repository=graph_repository,
         model_gateway=model_gateway,
         task_store=task_store,
         cube_store=cube_store,
+        preprocessor=ingest_pipeline,
+        stac_index=stac_index,
     )
     query_service = QueryService(
         graph_repository=graph_repository,
@@ -38,11 +63,18 @@ def main() -> None:
         atom_similarity_top_k=settings.atom_alignment_top_k,
         atom_similarity_threshold=settings.atom_alignment_score_threshold,
     )
+    delete_service = DeleteService(
+        graph_repository=graph_repository,
+        cube_store=cube_store,
+        task_store=task_store,
+        stac_index=stac_index,
+    )
 
     runner = WorkerRunner(
         task_store=task_store,
         ingest_service=ingest_service,
         query_service=query_service,
+        delete_service=delete_service,
         poll_interval_seconds=settings.task_poll_interval_seconds,
     )
     try:

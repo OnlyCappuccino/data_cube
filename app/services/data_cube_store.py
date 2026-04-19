@@ -43,8 +43,16 @@ class LocalDataCubeStore:
         image_uri: str,
         tensor_uri: str | None,
         metadata: dict[str, Any],
+        array_override: np.ndarray | None = None,
+        source_uri_override: str | None = None,
+        source_kind_override: str | None = None,
     ) -> dict[str, Any]:
-        array, source_uri, source_kind = self._load_patch_array(image_uri=image_uri, tensor_uri=tensor_uri)
+        if array_override is None:
+            array, source_uri, source_kind = self._load_patch_array(image_uri=image_uri, tensor_uri=tensor_uri)
+        else:
+            array = np.asarray(array_override)
+            source_uri = str(source_uri_override or image_uri or tensor_uri or "in-memory-array")
+            source_kind = str(source_kind_override or "preprocessed_array")
         array = self._normalize_array(array)
         array = self._to_hwc(array)
 
@@ -104,6 +112,16 @@ class LocalDataCubeStore:
             "bbox_cube": [float(v) for v in patch_bbox_cube],
         }
 
+    def load_patch_array(
+        self,
+        image_uri: str,
+        tensor_uri: str | None,
+    ) -> tuple[np.ndarray, str, str]:
+        array, source_uri, source_kind = self._load_patch_array(image_uri=image_uri, tensor_uri=tensor_uri)
+        array = self._normalize_array(array)
+        array = self._to_hwc(array)
+        return array, source_uri, source_kind
+
     def get_patch_meta(self, patch_id: str) -> dict[str, Any]:
         root = zarr.open_group(str(self.cube_store_path), mode="r")
         patches = root.get("patches")
@@ -138,6 +156,41 @@ class LocalDataCubeStore:
             raise KeyError(f"Patch not found in cube: {patch_id}")
         arr = patches[patch_id]["array"]
         return np.asarray(arr)
+
+    def delete_patch(self, patch_id: str) -> dict[str, Any]:
+        root = zarr.open_group(str(self.cube_store_path), mode="a")
+        patches = root.require_group("patches")
+        if patch_id not in patches:
+            return {
+                "patch_id": patch_id,
+                "patch_deleted": False,
+                "array_shape": None,
+                "array_dtype": None,
+                "array_nbytes": 0,
+                "remaining_patches": len(list(patches.keys())),
+            }
+
+        patch_group = patches[patch_id]
+        array_shape: list[int] | None = None
+        array_dtype: str | None = None
+        array_nbytes = 0
+        if "array" in patch_group:
+            array_obj = patch_group["array"]
+            array_shape = [int(dim) for dim in array_obj.shape]
+            array_dtype = str(array_obj.dtype)
+            array_nbytes = int(np.prod(array_obj.shape, dtype=np.int64)) * int(array_obj.dtype.itemsize)
+
+        del patches[patch_id]
+        self._compact_time_axis(root)
+
+        return {
+            "patch_id": patch_id,
+            "patch_deleted": True,
+            "array_shape": array_shape,
+            "array_dtype": array_dtype,
+            "array_nbytes": array_nbytes,
+            "remaining_patches": len(list(patches.keys())),
+        }
 
     def render_patch_preview_png(self, patch_id: str) -> bytes:
         try:
@@ -702,6 +755,30 @@ class LocalDataCubeStore:
         if timestamp not in axis:
             axis.append(timestamp)
             root.attrs["time_axis_json"] = json.dumps(axis, ensure_ascii=False)
+
+    def _compact_time_axis(self, root: Any) -> None:
+        patches = root.get("patches")
+        patch_timestamps: set[str] = set()
+        if patches is not None:
+            for patch_id in patches.keys():
+                attrs = dict(patches[patch_id].attrs)
+                timestamp = attrs.get("timestamp")
+                if isinstance(timestamp, str) and timestamp.strip():
+                    patch_timestamps.add(timestamp.strip())
+
+        raw = root.attrs.get("time_axis_json", "[]")
+        axis: list[str] = []
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    axis = [str(item) for item in parsed]
+            except json.JSONDecodeError:
+                axis = []
+
+        compacted = [timestamp for timestamp in axis if timestamp in patch_timestamps]
+        if compacted != axis:
+            root.attrs["time_axis_json"] = json.dumps(compacted, ensure_ascii=False)
 
     def _extract_patch_geospatial(
         self,

@@ -11,13 +11,17 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from app.config import Settings, get_settings
 from app.db.task_store import TaskStore
+from app.graph.factory import create_graph_repository
 from app.schemas import (
+    DeleteCreateRequest,
     IngestCreateRequest,
     QueryCreateRequest,
     TaskAcceptedResponse,
     TaskStatusResponse,
 )
 from app.services.data_cube_store import LocalDataCubeStore
+from app.services.delete_service import DeleteService
+from app.services.stac_index import StacCatalogIndex
 
 
 def _to_status_response(task) -> TaskStatusResponse:
@@ -158,7 +162,11 @@ def _window_slice_to_png_bytes(window_txyc: np.ndarray, t_index: int = 0) -> byt
     return buffer.getvalue()
 
 
-def create_app(settings: Settings | None = None, task_store: TaskStore | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    task_store: TaskStore | None = None,
+    delete_service: DeleteService | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
     task_store = task_store or TaskStore(settings.task_db_path)
     data_root = Path(settings.data_root).resolve()
@@ -170,6 +178,29 @@ def create_app(settings: Settings | None = None, task_store: TaskStore | None = 
     )
     ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
     app = FastAPI(title=settings.app_name, version="0.1.0")
+    managed_graph_repository = None
+    resolved_delete_service = delete_service
+
+    def _get_delete_service() -> DeleteService:
+        nonlocal managed_graph_repository
+        nonlocal resolved_delete_service
+        if resolved_delete_service is not None:
+            return resolved_delete_service
+        managed_graph_repository = create_graph_repository(settings)
+        resolved_delete_service = DeleteService(
+            graph_repository=managed_graph_repository,
+            cube_store=cube_store,
+            task_store=task_store,
+            stac_index=StacCatalogIndex(settings.stac_catalog_path),
+        )
+        return resolved_delete_service
+
+    @app.on_event("shutdown")
+    def _close_managed_graph_repository() -> None:
+        nonlocal managed_graph_repository
+        if managed_graph_repository is not None:
+            managed_graph_repository.close()
+            managed_graph_repository = None
 
     @app.get("/healthz")
     def healthz() -> dict[str, str | bool]:
@@ -368,6 +399,17 @@ def create_app(settings: Settings | None = None, task_store: TaskStore | None = 
 
         return Response(content=content, media_type="image/png")
 
+    @app.delete("/v1/patches/{patch_id}")
+    def delete_patch(
+        patch_id: str,
+        delete_orphan_atoms: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        service = _get_delete_service()
+        return service.delete_patch(
+            patch_id=patch_id,
+            delete_orphan_atoms=delete_orphan_atoms,
+        )
+
     @app.post("/v1/ingest", response_model=TaskAcceptedResponse)
     def create_ingest_job(req: IngestCreateRequest) -> TaskAcceptedResponse:
         task = task_store.create_task(
@@ -405,6 +447,25 @@ def create_app(settings: Settings | None = None, task_store: TaskStore | None = 
         response = _to_status_response(task)
         response.result = _augment_query_results_with_preview(response.result)
         return response
+
+    @app.post("/v1/delete", response_model=TaskAcceptedResponse)
+    def create_delete_job(req: DeleteCreateRequest) -> TaskAcceptedResponse:
+        task = task_store.create_task(
+            task_type="delete_patch",
+            payload={
+                "patch_id": req.patch_id,
+                "delete_orphan_atoms": req.delete_orphan_atoms,
+            },
+            max_attempts=req.max_attempts or settings.default_max_attempts,
+        )
+        return TaskAcceptedResponse(task_id=task.task_id, status=task.status)
+
+    @app.get("/v1/delete/{job_id}", response_model=TaskStatusResponse)
+    def get_delete_job(job_id: str) -> TaskStatusResponse:
+        task = task_store.get_task(job_id)
+        if not task or task.task_type != "delete_patch":
+            raise HTTPException(status_code=404, detail="Delete job not found.")
+        return _to_status_response(task)
 
     @app.get("/v1/tasks/{task_id}", response_model=TaskStatusResponse)
     def get_any_task(task_id: str) -> TaskStatusResponse:

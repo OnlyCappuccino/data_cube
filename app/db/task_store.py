@@ -246,6 +246,20 @@ class TaskStore:
             )
             conn.commit()
 
+    def delete_patch_mapping(self, patch_id: str) -> dict[str, Any]:
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM patch_mapping WHERE patch_id = ?",
+                (patch_id,),
+            )
+            conn.commit()
+            deleted_rows = int(cursor.rowcount or 0)
+        return {
+            "patch_id": patch_id,
+            "mapping_deleted": deleted_rows > 0,
+            "deleted_rows": deleted_rows,
+        }
+
     def _row_to_task(self, row: sqlite3.Row) -> TaskRecord:
         return TaskRecord(
             task_id=row["task_id"],
@@ -259,4 +273,3 @@ class TaskStore:
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
-

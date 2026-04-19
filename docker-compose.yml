@@ -12,7 +12,10 @@ services:
       - neo4j_logs:/logs
 
   model-gateway:
-    build: .
+    build:
+      context: .
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-deb.debian.org}
     container_name: semantic-cube-model-gateway
     command: uvicorn app.model_gateway:app --host 0.0.0.0 --port 8010
     environment:
@@ -60,7 +63,10 @@ services:
       start_period: 30m
 
   api:
-    build: .
+    build:
+      context: .
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-deb.debian.org}
     container_name: semantic-cube-api
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     ports:
@@ -87,7 +93,10 @@ services:
       - ./data:/data
 
   worker:
-    build: .
+    build:
+      context: .
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-deb.debian.org}
     container_name: semantic-cube-worker
     command: python -m app.worker
     environment:

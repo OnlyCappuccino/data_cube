@@ -20,6 +20,12 @@ class QueryCreateRequest(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=10)
 
 
+class DeleteCreateRequest(BaseModel):
+    patch_id: str = Field(..., min_length=1)
+    delete_orphan_atoms: bool = Field(default=True)
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+
+
 class TaskAcceptedResponse(BaseModel):
     task_id: str
     status: str
@@ -35,4 +41,3 @@ class TaskStatusResponse(BaseModel):
     result: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
-

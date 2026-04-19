@@ -1,9 +1,9 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>语义 Data Cube 控制台</title>
+    <title>语义 Data Cube 实时控制台</title>
     <style>
       :root {
         --bg: #0f172a;
@@ -23,9 +23,9 @@
         background: radial-gradient(circle at top right, #1e3a8a 0%, var(--bg) 46%);
         color: var(--text);
       }
-      .wrap { max-width: 1200px; margin: 0 auto; padding: 20px; }
+      .wrap { max-width: 1400px; margin: 0 auto; padding: 20px; }
       h1 { margin: 0 0 16px; font-size: 24px; }
-      .grid { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
+      .grid { display: grid; gap: 16px; grid-template-columns: 1fr 1fr 1fr; }
       .panel {
         background: rgba(17, 24, 39, 0.9);
         border: 1px solid #334155;
@@ -34,11 +34,7 @@
       }
       .panel h2 { margin: 0 0 10px; font-size: 18px; }
       .row { margin-bottom: 10px; }
-      .row-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 10px;
-      }
+      .row-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
       label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
       input, textarea {
         width: 100%;
@@ -97,8 +93,20 @@
         border-radius: 8px;
         padding: 10px;
       }
-      @media (max-width: 900px) {
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .check-row input[type="checkbox"] {
+        width: auto;
+      }
+      @media (max-width: 1200px) {
         .grid { grid-template-columns: 1fr; }
+      }
+      @media (max-width: 900px) {
         .row-grid { grid-template-columns: 1fr; }
       }
     </style>
@@ -126,7 +134,7 @@
           <h2>创建查询任务</h2>
           <div class="row">
             <label for="query">查询文本</label>
-            <textarea id="query">城市内涝水淹建筑，排除云和阴影</textarea>
+            <textarea id="query">城市内涝淹没建筑，排除云和阴影</textarea>
           </div>
           <div class="row">
             <label for="topk">返回数量 Top-K</label>
@@ -139,6 +147,25 @@
             <span id="query-status" class="status pending">空闲</span>
           </div>
           <pre id="query-json">等待任务中...</pre>
+        </section>
+
+        <section class="panel">
+          <h2>创建删除任务（异步）</h2>
+          <div class="row">
+            <label for="delete-patch-id">Patch ID</label>
+            <input id="delete-patch-id" value="patch-004" />
+          </div>
+          <div class="row check-row">
+            <input id="delete-orphan" type="checkbox" checked />
+            <label for="delete-orphan" style="margin:0;">删除孤立原子语义节点</label>
+          </div>
+          <button id="submit-delete">提交删除</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>删除任务：</strong>
+            <span id="delete-id">-</span>
+            <span id="delete-status" class="status pending">空闲</span>
+          </div>
+          <pre id="delete-json">等待任务中...</pre>
         </section>
       </div>
 
@@ -202,6 +229,11 @@
       const queryIdEl = document.getElementById("query-id");
       const queryStatusEl = document.getElementById("query-status");
       const queryJsonEl = document.getElementById("query-json");
+
+      const deleteIdEl = document.getElementById("delete-id");
+      const deleteStatusEl = document.getElementById("delete-status");
+      const deleteJsonEl = document.getElementById("delete-json");
+
       const resultCardsEl = document.getElementById("result-cards");
       const geoWindowJsonEl = document.getElementById("geo-window-json");
       const geoWindowImgEl = document.getElementById("geo-window-img");
@@ -225,8 +257,8 @@
       }
 
       function stopPoll(taskId) {
-        const h = polls.get(taskId);
-        if (h) clearInterval(h);
+        const handle = polls.get(taskId);
+        if (handle) clearInterval(handle);
         polls.delete(taskId);
       }
 
@@ -244,6 +276,7 @@
           img.alt = row.patch_id || "preview";
           img.src = row.cube_preview_url || row.preview_url || "";
           img.referrerPolicy = "no-referrer";
+
           const meta = document.createElement("div");
           meta.className = "meta";
           const score = typeof row.score === "number" ? row.score.toFixed(4) : "-";
@@ -255,6 +288,7 @@
             (row.cube_meta_url ? "<a href='" + row.cube_meta_url + "' target='_blank' style='color:#7dd3fc;'>cube 元数据</a>" : "") +
             (row.cube_array_url ? " | <a href='" + row.cube_array_url + "' target='_blank' style='color:#7dd3fc;'>cube 数组</a>" : "") +
             "</div>";
+
           card.appendChild(img);
           card.appendChild(meta);
           resultCardsEl.appendChild(card);
@@ -267,16 +301,21 @@
           throw new Error("任务获取失败: " + res.status);
         }
         const data = await res.json();
+
         if (kind === "ingest") {
           setStatus(ingestStatusEl, data.status);
           ingestJsonEl.textContent = pretty(data);
-        } else {
+        } else if (kind === "query") {
           setStatus(queryStatusEl, data.status);
           queryJsonEl.textContent = pretty(data);
           if (data.status === "completed" && data.result && data.result.results) {
             renderQueryCards(data.result.results);
           }
+        } else if (kind === "delete") {
+          setStatus(deleteStatusEl, data.status);
+          deleteJsonEl.textContent = pretty(data);
         }
+
         if (data.status === "completed" || data.status === "failed") {
           stopPoll(taskId);
         }
@@ -327,6 +366,24 @@
         startPolling(data.task_id, "query");
       });
 
+      document.getElementById("submit-delete").addEventListener("click", async () => {
+        const patchId = document.getElementById("delete-patch-id").value.trim();
+        const deleteOrphanAtoms = document.getElementById("delete-orphan").checked;
+        const res = await fetch("/v1/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ patch_id: patchId, delete_orphan_atoms: deleteOrphanAtoms }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          deleteJsonEl.textContent = pretty(data);
+          return;
+        }
+        deleteIdEl.textContent = data.task_id;
+        setStatus(deleteStatusEl, data.status);
+        startPolling(data.task_id, "delete");
+      });
+
       document.getElementById("submit-geo-window").addEventListener("click", async () => {
         const params = new URLSearchParams({
           bbox: document.getElementById("geo-bbox").value.trim(),
@@ -335,6 +392,7 @@
           out_height: String(Number(document.getElementById("geo-height").value || "256")),
           fmt: "json",
         });
+
         const timeStart = document.getElementById("geo-time-start").value.trim();
         const timeEnd = document.getElementById("geo-time-end").value.trim();
         const channels = document.getElementById("geo-channels").value.trim();

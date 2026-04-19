@@ -10,6 +10,7 @@ from app.services.model_gateway_real import GatewayRuntimeSettings, RealModelGat
 from app.services.stub_models import (
     clip_embed_image,
     clip_embed_text,
+    extract_atom_relations_heuristic,
     decompose_task_heuristic,
     extract_atomic_semantics_heuristic,
 )
@@ -33,6 +34,12 @@ class EmbedTextRequest(BaseModel):
 
 class EmbedImageRequest(BaseModel):
     image_uri: str
+
+
+class ExtractRelationsRequest(BaseModel):
+    image_uri: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    atoms: list[str] = Field(default_factory=list)
 
 
 gateway_settings = GatewayRuntimeSettings()
@@ -82,6 +89,26 @@ def decompose_task(req: DecomposeRequest) -> dict[str, Any]:
     return {
         "required_atoms": spec.required_atoms,
         "excluded_atoms": spec.excluded_atoms,
+        "required_relations": [
+            {
+                "source_atom": rel.source_atom,
+                "relation": rel.relation,
+                "target_atom": rel.target_atom,
+                "confidence": rel.confidence,
+                "provenance": rel.provenance,
+            }
+            for rel in spec.required_relations
+        ],
+        "excluded_relations": [
+            {
+                "source_atom": rel.source_atom,
+                "relation": rel.relation,
+                "target_atom": rel.target_atom,
+                "confidence": rel.confidence,
+                "provenance": rel.provenance,
+            }
+            for rel in spec.excluded_relations
+        ],
         "reasoning": spec.reasoning,
     }
 
@@ -99,6 +126,32 @@ def extract_atomic_semantics(req: ExtractRequest) -> dict[str, Any]:
         "reasoning": {
             "checkpoint": "mm-vision-checkpoint-b",
             "strategy": "heuristic-atom-extraction",
+        },
+    }
+
+
+@app.post("/internal/extract_atom_relations")
+def extract_atom_relations(req: ExtractRelationsRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.extract_atom_relations(req.image_uri, req.metadata, req.atoms)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"MM-Vision relation backend failed: {exc}") from exc
+    relations = extract_atom_relations_heuristic(req.image_uri, req.metadata, req.atoms)
+    return {
+        "relations": [
+            {
+                "source_atom": rel.source_atom,
+                "relation": rel.relation,
+                "target_atom": rel.target_atom,
+                "confidence": rel.confidence,
+                "provenance": rel.provenance,
+            }
+            for rel in relations
+        ],
+        "reasoning": {
+            "checkpoint": "mm-vision-checkpoint-b",
+            "strategy": "heuristic-relation-extraction",
         },
     }
 

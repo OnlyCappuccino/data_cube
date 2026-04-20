@@ -5,7 +5,7 @@ from typing import Any
 
 from neo4j import GraphDatabase
 
-from app.domain import AtomRelation, CandidatePatch, PatchRecord, SemanticAtomMatch
+from app.domain import CandidatePatch, PatchRecord, RelationEvidence, SemanticConceptMatch, SemanticEvidence
 
 
 class Neo4jGraphRepository:
@@ -13,13 +13,68 @@ class Neo4jGraphRepository:
         self._database = database
         self._driver = GraphDatabase.driver(uri, auth=(user, password))
 
+    @staticmethod
+    def _parse_bbox(raw: object) -> tuple[float, float, float, float] | None:
+        if isinstance(raw, (list, tuple)) and len(raw) == 4:
+            try:
+                return (
+                    float(raw[0]),
+                    float(raw[1]),
+                    float(raw[2]),
+                    float(raw[3]),
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _extract_patch_projection(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        bbox = self._parse_bbox(metadata.get("bbox"))
+        return {
+            "timestamp": str(metadata.get("timestamp")) if metadata.get("timestamp") is not None else None,
+            "sensor": str(metadata.get("sensor")) if metadata.get("sensor") is not None else None,
+            "cloud_ratio": float(metadata["cloud_ratio"]) if isinstance(metadata.get("cloud_ratio"), (int, float)) else None,
+            "quality_score": float(metadata["quality_score"]) if isinstance(metadata.get("quality_score"), (int, float)) else None,
+            "crs": str(metadata.get("crs")) if metadata.get("crs") is not None else None,
+            "bbox_minx": bbox[0] if bbox is not None else None,
+            "bbox_miny": bbox[1] if bbox is not None else None,
+            "bbox_maxx": bbox[2] if bbox is not None else None,
+            "bbox_maxy": bbox[3] if bbox is not None else None,
+        }
+
+    def _parse_query_filters(self, filters: dict[str, object] | None) -> dict[str, Any]:
+        filters = filters or {}
+        bbox = self._parse_bbox(filters.get("bbox"))
+        return {
+            "time_start": str(filters.get("time_start")) if isinstance(filters.get("time_start"), str) else None,
+            "time_end": str(filters.get("time_end")) if isinstance(filters.get("time_end"), str) else None,
+            "sensor": str(filters.get("sensor")) if isinstance(filters.get("sensor"), str) else None,
+            "crs": str(filters.get("crs")) if isinstance(filters.get("crs"), str) else None,
+            "min_quality_score": (
+                float(filters["min_quality_score"])
+                if isinstance(filters.get("min_quality_score"), (int, float))
+                else None
+            ),
+            "max_cloud_ratio": (
+                float(filters["max_cloud_ratio"])
+                if isinstance(filters.get("max_cloud_ratio"), (int, float))
+                else None
+            ),
+            "bbox_minx": bbox[0] if bbox is not None else None,
+            "bbox_miny": bbox[1] if bbox is not None else None,
+            "bbox_maxx": bbox[2] if bbox is not None else None,
+            "bbox_maxy": bbox[3] if bbox is not None else None,
+        }
+
     def ensure_schema(self) -> None:
         with self._driver.session(database=self._database) as session:
             session.run(
                 "CREATE CONSTRAINT patch_id_unique IF NOT EXISTS FOR (p:Patch) REQUIRE p.patch_id IS UNIQUE"
             )
             session.run(
-                "CREATE CONSTRAINT atom_name_unique IF NOT EXISTS FOR (a:SemanticAtom) REQUIRE a.name IS UNIQUE"
+                "CREATE CONSTRAINT concept_name_unique IF NOT EXISTS FOR (c:Concept) REQUIRE c.name IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT evidence_id_unique IF NOT EXISTS FOR (e:SemanticEvidence) REQUIRE e.evidence_id IS UNIQUE"
             )
             session.run(
                 """
@@ -35,8 +90,8 @@ class Neo4jGraphRepository:
             )
             session.run(
                 """
-                CREATE VECTOR INDEX atom_embedding_index IF NOT EXISTS
-                FOR (a:SemanticAtom) ON (a.embedding)
+                CREATE VECTOR INDEX concept_embedding_index IF NOT EXISTS
+                FOR (c:Concept) ON (c.embedding)
                 OPTIONS {
                   indexConfig: {
                     `vector.dimensions`: 512,
@@ -45,165 +100,194 @@ class Neo4jGraphRepository:
                 }
                 """
             )
+            session.run(
+                "CREATE INDEX evidence_status_confidence_idx IF NOT EXISTS FOR (e:SemanticEvidence) ON (e.status, e.confidence)"
+            )
+            session.run(
+                "CREATE INDEX evidence_relation_conf_idx IF NOT EXISTS FOR ()-[r:EVIDENCE_RELATION]-() ON (r.confidence)"
+            )
+            session.run("CREATE INDEX patch_timestamp_idx IF NOT EXISTS FOR (p:Patch) ON (p.timestamp)")
+            session.run("CREATE INDEX patch_sensor_idx IF NOT EXISTS FOR (p:Patch) ON (p.sensor)")
+            session.run("CREATE INDEX patch_quality_idx IF NOT EXISTS FOR (p:Patch) ON (p.quality_score)")
+            session.run("CREATE INDEX patch_cloud_ratio_idx IF NOT EXISTS FOR (p:Patch) ON (p.cloud_ratio)")
 
     def upsert_patch(self, patch: PatchRecord) -> None:
-        atoms = [
+        evidence_payload = [
             {
-                "name": atom_name,
-                "embedding": patch.atom_embeddings.get(atom_name),
+                "evidence_id": ev.evidence_id,
+                "concept": ev.concept,
+                "status": ev.status,
+                "confidence": ev.confidence,
+                "patch_id": ev.patch_id,
+                "run_id": ev.run_id,
+                "prompt_version": ev.prompt_version,
+                "raw_label": ev.raw_label,
+                "evidence_text": ev.evidence_text,
+                "location_region": ev.location_region,
+                "bbox": ev.bbox,
+                "geometry_level": ev.geometry_level,
+                "evidence_scope": ev.evidence_scope,
+                "spatial_verified": ev.spatial_verified,
+                "patch_bbox": ev.patch_bbox,
+                "model_version": ev.model_version,
+                "source": ev.source,
+                "clip_score": ev.clip_score,
+                "mllm_score": ev.mllm_score,
+                "metadata_score": ev.metadata_score,
+                "quality_score": ev.quality_score,
+                "fused_confidence": ev.fused_confidence,
+                "concept_type": ev.concept_type,
+                "concept_negative": ev.concept_negative,
+                "concept_embedding": (
+                    ev.concept_embedding or patch.concept_embeddings.get(ev.concept)
+                ),
             }
-            for atom_name in patch.atoms
+            for ev in patch.semantic_evidence
         ]
+        relation_payload = [
+            {
+                "source_concept": rel.source_concept,
+                "relation": rel.relation,
+                "target_concept": rel.target_concept,
+                "confidence": rel.confidence,
+                "provenance": rel.provenance,
+                "status": rel.status,
+                "relation_id": rel.relation_id,
+                "patch_id": rel.patch_id,
+                "source_evidence_id": rel.source_evidence_id,
+                "target_evidence_id": rel.target_evidence_id,
+                "source": rel.source,
+                "evidence_text": rel.evidence_text,
+                "run_id": rel.run_id,
+                "model_version": rel.model_version,
+                "evidence_level": rel.evidence_level,
+                "spatial_verified": rel.spatial_verified,
+                "relation_basis": rel.relation_basis,
+                "geometry_level": rel.geometry_level,
+            }
+            for rel in patch.relation_evidence
+        ]
+        patch_projection = self._extract_patch_projection(patch.metadata)
         params = {
             "patch_id": patch.patch_id,
             "image_uri": patch.image_uri,
             "tensor_uri": patch.tensor_uri,
             "metadata_json": json.dumps(patch.metadata, ensure_ascii=False),
             "embedding": patch.embedding,
-            "atoms": atoms,
-            "relations": [
-                {
-                    "source_atom": rel.source_atom,
-                    "relation": rel.relation,
-                    "target_atom": rel.target_atom,
-                    "confidence": rel.confidence,
-                    "provenance": rel.provenance,
-                }
-                for rel in patch.atom_relations
-            ],
+            "evidence": evidence_payload,
+            "relations": relation_payload,
+            **patch_projection,
         }
         query = """
         MERGE (p:Patch {patch_id: $patch_id})
         SET p.image_uri = $image_uri,
             p.tensor_uri = $tensor_uri,
             p.metadata_json = $metadata_json,
-            p.embedding = $embedding
+            p.embedding = $embedding,
+            p.timestamp = $timestamp,
+            p.sensor = $sensor,
+            p.cloud_ratio = $cloud_ratio,
+            p.quality_score = $quality_score,
+            p.crs = $crs,
+            p.bbox_minx = $bbox_minx,
+            p.bbox_miny = $bbox_miny,
+            p.bbox_maxx = $bbox_maxx,
+            p.bbox_maxy = $bbox_maxy
         WITH p
-        OPTIONAL MATCH (p)-[r:HAS_ATOM]->(:SemanticAtom)
-        DELETE r
+        OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(old:SemanticEvidence)
+        DETACH DELETE old
         WITH p
-        OPTIONAL MATCH ()-[sr:ATOM_SPATIAL_REL {patch_id: $patch_id}]->()
-        DELETE sr
-        WITH p
-        UNWIND $atoms AS atom
-            MERGE (a:SemanticAtom {name: atom.name})
-            SET a.embedding = CASE
-                WHEN atom.embedding IS NULL THEN a.embedding
-                ELSE atom.embedding
-            END
-            MERGE (p)-[:HAS_ATOM]->(a)
+        UNWIND $evidence AS ev
+            MERGE (c:Concept {name: ev.concept})
+            SET c.type = coalesce(ev.concept_type, c.type),
+                c.negative = coalesce(ev.concept_negative, c.negative),
+                c.embedding = CASE
+                    WHEN ev.concept_embedding IS NULL THEN c.embedding
+                    ELSE ev.concept_embedding
+                END
+            CREATE (e:SemanticEvidence {
+                evidence_id: ev.evidence_id,
+                patch_id: $patch_id,
+                concept: ev.concept,
+                status: ev.status,
+                confidence: ev.confidence,
+                run_id: ev.run_id,
+                prompt_version: ev.prompt_version,
+                raw_label: ev.raw_label,
+                evidence_text: ev.evidence_text,
+                location_region: ev.location_region,
+                bbox: ev.bbox,
+                geometry_level: ev.geometry_level,
+                evidence_scope: ev.evidence_scope,
+                spatial_verified: ev.spatial_verified,
+                patch_bbox: ev.patch_bbox,
+                model_version: ev.model_version,
+                source: ev.source,
+                clip_score: ev.clip_score,
+                mllm_score: ev.mllm_score,
+                metadata_score: ev.metadata_score,
+                quality_score: ev.quality_score,
+                fused_confidence: ev.fused_confidence
+            })
+            MERGE (p)-[:HAS_EVIDENCE]->(e)
+            MERGE (e)-[:OF_CONCEPT]->(c)
         WITH p
         UNWIND $relations AS rel
-            MATCH (src:SemanticAtom {name: rel.source_atom})
-            MATCH (dst:SemanticAtom {name: rel.target_atom})
-            CREATE (src)-[:ATOM_SPATIAL_REL {
+            MATCH (p)-[:HAS_EVIDENCE]->(src:SemanticEvidence {concept: rel.source_concept})
+            MATCH (p)-[:HAS_EVIDENCE]->(dst:SemanticEvidence {concept: rel.target_concept})
+            MERGE (src)-[r:EVIDENCE_RELATION {
                 patch_id: $patch_id,
+                source_concept: rel.source_concept,
                 relation: rel.relation,
-                confidence: rel.confidence,
-                provenance: rel.provenance
+                target_concept: rel.target_concept
             }]->(dst)
+            SET r.confidence = rel.confidence,
+                r.provenance = rel.provenance,
+                r.status = rel.status,
+                r.relation_id = rel.relation_id,
+                r.source_evidence_id = rel.source_evidence_id,
+                r.target_evidence_id = rel.target_evidence_id,
+                r.source = rel.source,
+                r.evidence_text = rel.evidence_text,
+                r.run_id = rel.run_id,
+                r.model_version = rel.model_version,
+                r.evidence_level = rel.evidence_level,
+                r.spatial_verified = rel.spatial_verified,
+                r.relation_basis = rel.relation_basis,
+                r.geometry_level = rel.geometry_level
         """
         with self._driver.session(database=self._database) as session:
             session.run(query, params)
 
-    def get_known_atoms(self) -> set[str]:
-        query = "MATCH (a:SemanticAtom) RETURN a.name AS name"
+    def get_known_concepts(self) -> set[str]:
+        query = "MATCH (c:Concept) RETURN c.name AS name"
         with self._driver.session(database=self._database) as session:
-            records = list(session.run(query))
-        return {r["name"] for r in records if r["name"]}
+            rows = list(session.run(query))
+        return {row["name"] for row in rows if row["name"]}
 
-    def search_similar_atoms(
+    def search_similar_concepts(
         self,
         query_embedding: list[float],
         limit: int,
         min_score: float,
-    ) -> list[SemanticAtomMatch]:
+    ) -> list[SemanticConceptMatch]:
         query = """
-        CALL db.index.vector.queryNodes('atom_embedding_index', $limit, $query_embedding)
+        CALL db.index.vector.queryNodes('concept_embedding_index', $limit, $query_embedding)
         YIELD node, score
         WHERE score >= $min_score
-        RETURN node.name AS atom_name, score
+        RETURN node.name AS concept_name, score
         ORDER BY score DESC
         """
-        params = {
-            "query_embedding": query_embedding,
-            "limit": limit,
-            "min_score": min_score,
-        }
+        params = {"query_embedding": query_embedding, "limit": limit, "min_score": min_score}
         with self._driver.session(database=self._database) as session:
             rows = list(session.run(query, params))
         return [
-            SemanticAtomMatch(
-                atom_name=row["atom_name"],
-                score=float(row["score"]),
-            )
+            SemanticConceptMatch(concept_name=row["concept_name"], score=float(row["score"]))
             for row in rows
-            if row["atom_name"]
+            if row.get("concept_name")
         ]
 
-    def query_candidates(
-        self,
-        required_atom_groups: list[list[str]],
-        excluded_atom_groups: list[list[str]],
-        required_relation_groups: list[dict[str, list[str]]],
-        excluded_relation_groups: list[dict[str, list[str]]],
-        query_embedding: list[float],
-        prefetch_limit: int,
-        limit: int,
-        filters: dict[str, object] | None = None,
-    ) -> list[CandidatePatch]:
-        del filters
-        query = """
-        CALL db.index.vector.queryNodes('patch_embedding_index', $prefetch, $query_embedding)
-        YIELD node, score
-        WITH node AS p, score
-        WHERE all(group IN $required_atom_groups WHERE EXISTS {
-            MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
-            WHERE a.name IN group
-        })
-        AND none(group IN $excluded_atom_groups WHERE EXISTS {
-            MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
-            WHERE a.name IN group
-        })
-        AND all(relc IN $required_relation_groups WHERE EXISTS {
-            MATCH (src:SemanticAtom)-[sr:ATOM_SPATIAL_REL {patch_id: p.patch_id}]->(dst:SemanticAtom)
-            WHERE src.name IN relc.source_atoms
-              AND dst.name IN relc.target_atoms
-              AND sr.relation IN relc.relations
-        })
-        AND none(relc IN $excluded_relation_groups WHERE EXISTS {
-            MATCH (src:SemanticAtom)-[sr:ATOM_SPATIAL_REL {patch_id: p.patch_id}]->(dst:SemanticAtom)
-            WHERE src.name IN relc.source_atoms
-              AND dst.name IN relc.target_atoms
-              AND sr.relation IN relc.relations
-        })
-        OPTIONAL MATCH (src2:SemanticAtom)-[sr2:ATOM_SPATIAL_REL {patch_id: p.patch_id}]->(dst2:SemanticAtom)
-        OPTIONAL MATCH (p)-[:HAS_ATOM]->(a:SemanticAtom)
-        RETURN p.patch_id AS patch_id,
-               p.image_uri AS image_uri,
-               p.tensor_uri AS tensor_uri,
-               p.metadata_json AS metadata_json,
-               p.embedding AS embedding,
-               collect(DISTINCT a.name) AS atoms,
-               collect(DISTINCT {
-                   source_atom: src2.name,
-                   relation: sr2.relation,
-                   target_atom: dst2.name,
-                   confidence: sr2.confidence,
-                   provenance: sr2.provenance
-               }) AS atom_relations,
-               score AS vector_score
-        LIMIT $limit
-        """
-        params: dict[str, Any] = {
-            "required_atom_groups": required_atom_groups,
-            "excluded_atom_groups": excluded_atom_groups,
-            "required_relation_groups": required_relation_groups,
-            "excluded_relation_groups": excluded_relation_groups,
-            "query_embedding": query_embedding,
-            "prefetch": max(prefetch_limit, limit),
-            "limit": limit,
-        }
+    def _run_candidate_query(self, query: str, params: dict[str, Any]) -> list[CandidatePatch]:
         with self._driver.session(database=self._database) as session:
             rows = list(session.run(query, params))
 
@@ -218,80 +302,387 @@ class Neo4jGraphRepository:
                     tensor_uri=row["tensor_uri"],
                     metadata=metadata,
                     embedding=list(row["embedding"] or []),
-                    atoms=[a for a in row["atoms"] if a],
-                    atom_relations=self._parse_relation_rows(row.get("atom_relations")),
+                    semantic_evidence=self._parse_evidence_rows(row.get("evidence_rows")),
+                    relation_evidence=self._parse_relation_rows(row.get("relation_rows")),
                     vector_score=float(row["vector_score"]) if row["vector_score"] is not None else None,
                 )
             )
         return result
 
+    def query_candidates(
+        self,
+        required_concept_groups: list[list[str]],
+        required_relation_groups: list[dict[str, list[str]]],
+        query_embedding: list[float],
+        prefetch_limit: int,
+        limit: int,
+        filters: dict[str, object] | None = None,
+        present_threshold: float = 0.75,
+        relation_threshold: float = 0.65,
+    ) -> list[CandidatePatch]:
+        query = """
+        CALL db.index.vector.queryNodes('patch_embedding_index', $prefetch, $query_embedding)
+        YIELD node, score
+        WITH node AS p, score
+        WHERE ($time_start IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp >= $time_start))
+          AND ($time_end IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp <= $time_end))
+          AND ($sensor IS NULL OR p.sensor = $sensor)
+          AND ($crs IS NULL OR p.crs = $crs)
+          AND ($min_quality_score IS NULL OR (p.quality_score IS NOT NULL AND p.quality_score >= $min_quality_score))
+          AND ($max_cloud_ratio IS NULL OR (p.cloud_ratio IS NOT NULL AND p.cloud_ratio <= $max_cloud_ratio))
+          AND ($bbox_minx IS NULL OR (p.bbox_maxx IS NOT NULL AND p.bbox_maxx >= $bbox_minx))
+          AND ($bbox_miny IS NULL OR (p.bbox_maxy IS NOT NULL AND p.bbox_maxy >= $bbox_miny))
+          AND ($bbox_maxx IS NULL OR (p.bbox_minx IS NOT NULL AND p.bbox_minx <= $bbox_maxx))
+          AND ($bbox_maxy IS NULL OR (p.bbox_miny IS NOT NULL AND p.bbox_miny <= $bbox_maxy))
+        WITH p, score
+        WHERE all(group IN $required_concept_groups WHERE EXISTS {
+            MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+            WHERE c.name IN group
+              AND e.status = 'present'
+              AND coalesce(e.fused_confidence, e.confidence, 0.0) >= $present_threshold
+        })
+        AND all(relc IN $required_relation_groups WHERE EXISTS {
+            MATCH (p)-[:HAS_EVIDENCE]->(src:SemanticEvidence)-[:OF_CONCEPT]->(sc:Concept)
+            MATCH (p)-[:HAS_EVIDENCE]->(dst:SemanticEvidence)-[:OF_CONCEPT]->(tc:Concept)
+            MATCH (src)-[r:EVIDENCE_RELATION {patch_id: p.patch_id}]->(dst)
+            WHERE sc.name IN relc.source_concepts
+              AND tc.name IN relc.target_concepts
+              AND r.relation IN relc.relations
+              AND coalesce(r.confidence, 0.0) >= $relation_threshold
+              AND coalesce(r.status, 'present') <> 'absent'
+        })
+        OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+        WITH p, score, collect(DISTINCT {
+            evidence_id: e.evidence_id,
+            concept: c.name,
+            status: e.status,
+            confidence: e.confidence,
+            patch_id: e.patch_id,
+            run_id: e.run_id,
+            prompt_version: e.prompt_version,
+            raw_label: e.raw_label,
+            evidence_text: e.evidence_text,
+            location_region: e.location_region,
+            bbox: e.bbox,
+            geometry_level: e.geometry_level,
+            evidence_scope: e.evidence_scope,
+            spatial_verified: e.spatial_verified,
+            patch_bbox: e.patch_bbox,
+            model_version: e.model_version,
+            source: e.source,
+            clip_score: e.clip_score,
+            mllm_score: e.mllm_score,
+            metadata_score: e.metadata_score,
+            quality_score: e.quality_score,
+            fused_confidence: e.fused_confidence,
+            concept_type: c.type,
+            concept_negative: c.negative
+        }) AS evidence_rows
+        OPTIONAL MATCH (src2:SemanticEvidence)-[r2:EVIDENCE_RELATION {patch_id: p.patch_id}]->(dst2:SemanticEvidence)
+        RETURN p.patch_id AS patch_id,
+               p.image_uri AS image_uri,
+               p.tensor_uri AS tensor_uri,
+               p.metadata_json AS metadata_json,
+               p.embedding AS embedding,
+               evidence_rows,
+               collect(DISTINCT {
+                    relation_id: r2.relation_id,
+                    patch_id: r2.patch_id,
+                    source_concept: r2.source_concept,
+                    relation: r2.relation,
+                    target_concept: r2.target_concept,
+                    confidence: r2.confidence,
+                    provenance: r2.provenance,
+                    status: r2.status,
+                    source_evidence_id: r2.source_evidence_id,
+                    target_evidence_id: r2.target_evidence_id,
+                    source: r2.source,
+                    evidence_text: r2.evidence_text,
+                    run_id: r2.run_id,
+                    model_version: r2.model_version,
+                    evidence_level: r2.evidence_level,
+                    spatial_verified: r2.spatial_verified,
+                    relation_basis: r2.relation_basis,
+                    geometry_level: r2.geometry_level
+               }) AS relation_rows,
+               score AS vector_score
+        LIMIT $limit
+        """
+        parsed_filters = self._parse_query_filters(filters)
+        params: dict[str, Any] = {
+            "required_concept_groups": required_concept_groups,
+            "required_relation_groups": required_relation_groups,
+            "query_embedding": query_embedding,
+            "prefetch": max(prefetch_limit, limit),
+            "limit": limit,
+            "present_threshold": present_threshold,
+            "relation_threshold": relation_threshold,
+            **parsed_filters,
+        }
+        return self._run_candidate_query(query, params)
+
+    def query_graph_candidates(
+        self,
+        required_concept_groups: list[list[str]],
+        required_relation_groups: list[dict[str, list[str]]],
+        limit: int,
+        filters: dict[str, object] | None = None,
+        present_threshold: float = 0.75,
+        relation_threshold: float = 0.65,
+    ) -> list[CandidatePatch]:
+        if not required_concept_groups and not required_relation_groups:
+            return []
+        query = """
+        CALL {
+            WITH $required_concept_groups AS required_concept_groups, $present_threshold AS present_threshold
+            UNWIND range(0, size(required_concept_groups) - 1) AS group_idx
+            MATCH (c:Concept)<-[:OF_CONCEPT]-(e:SemanticEvidence)<-[:HAS_EVIDENCE]-(p:Patch)
+            WHERE c.name IN required_concept_groups[group_idx]
+              AND e.status = 'present'
+              AND coalesce(e.fused_confidence, e.confidence, 0.0) >= present_threshold
+            RETURN p, group_idx
+        }
+        WITH p, collect(DISTINCT group_idx) AS matched_group_idx
+        WHERE size(matched_group_idx) = size($required_concept_groups)
+          AND ($time_start IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp >= $time_start))
+          AND ($time_end IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp <= $time_end))
+          AND ($sensor IS NULL OR p.sensor = $sensor)
+          AND ($crs IS NULL OR p.crs = $crs)
+          AND ($min_quality_score IS NULL OR (p.quality_score IS NOT NULL AND p.quality_score >= $min_quality_score))
+          AND ($max_cloud_ratio IS NULL OR (p.cloud_ratio IS NOT NULL AND p.cloud_ratio <= $max_cloud_ratio))
+          AND ($bbox_minx IS NULL OR (p.bbox_maxx IS NOT NULL AND p.bbox_maxx >= $bbox_minx))
+          AND ($bbox_miny IS NULL OR (p.bbox_maxy IS NOT NULL AND p.bbox_maxy >= $bbox_miny))
+          AND ($bbox_maxx IS NULL OR (p.bbox_minx IS NOT NULL AND p.bbox_minx <= $bbox_maxx))
+          AND ($bbox_maxy IS NULL OR (p.bbox_miny IS NOT NULL AND p.bbox_miny <= $bbox_maxy))
+          AND all(relc IN $required_relation_groups WHERE EXISTS {
+              MATCH (p)-[:HAS_EVIDENCE]->(src:SemanticEvidence)-[:OF_CONCEPT]->(sc:Concept)
+              MATCH (p)-[:HAS_EVIDENCE]->(dst:SemanticEvidence)-[:OF_CONCEPT]->(tc:Concept)
+              MATCH (src)-[r:EVIDENCE_RELATION {patch_id: p.patch_id}]->(dst)
+              WHERE sc.name IN relc.source_concepts
+                AND tc.name IN relc.target_concepts
+                AND r.relation IN relc.relations
+                AND coalesce(r.confidence, 0.0) >= $relation_threshold
+                AND coalesce(r.status, 'present') <> 'absent'
+          })
+        OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+        WITH p, collect(DISTINCT {
+            evidence_id: e.evidence_id,
+            concept: c.name,
+            status: e.status,
+            confidence: e.confidence,
+            patch_id: e.patch_id,
+            run_id: e.run_id,
+            prompt_version: e.prompt_version,
+            raw_label: e.raw_label,
+            evidence_text: e.evidence_text,
+            location_region: e.location_region,
+            bbox: e.bbox,
+            geometry_level: e.geometry_level,
+            evidence_scope: e.evidence_scope,
+            spatial_verified: e.spatial_verified,
+            patch_bbox: e.patch_bbox,
+            model_version: e.model_version,
+            source: e.source,
+            clip_score: e.clip_score,
+            mllm_score: e.mllm_score,
+            metadata_score: e.metadata_score,
+            quality_score: e.quality_score,
+            fused_confidence: e.fused_confidence,
+            concept_type: c.type,
+            concept_negative: c.negative
+        }) AS evidence_rows
+        OPTIONAL MATCH (src2:SemanticEvidence)-[r2:EVIDENCE_RELATION {patch_id: p.patch_id}]->(dst2:SemanticEvidence)
+        RETURN p.patch_id AS patch_id,
+               p.image_uri AS image_uri,
+               p.tensor_uri AS tensor_uri,
+               p.metadata_json AS metadata_json,
+               p.embedding AS embedding,
+               evidence_rows,
+               collect(DISTINCT {
+                    relation_id: r2.relation_id,
+                    patch_id: r2.patch_id,
+                    source_concept: r2.source_concept,
+                    relation: r2.relation,
+                    target_concept: r2.target_concept,
+                    confidence: r2.confidence,
+                    provenance: r2.provenance,
+                    status: r2.status,
+                    source_evidence_id: r2.source_evidence_id,
+                    target_evidence_id: r2.target_evidence_id,
+                    source: r2.source,
+                    evidence_text: r2.evidence_text,
+                    run_id: r2.run_id,
+                    model_version: r2.model_version,
+                    evidence_level: r2.evidence_level,
+                    spatial_verified: r2.spatial_verified,
+                    relation_basis: r2.relation_basis,
+                    geometry_level: r2.geometry_level
+               }) AS relation_rows,
+               NULL AS vector_score
+        ORDER BY p.patch_id
+        LIMIT $limit
+        """
+        parsed_filters = self._parse_query_filters(filters)
+        params: dict[str, Any] = {
+            "required_concept_groups": required_concept_groups,
+            "required_relation_groups": required_relation_groups,
+            "limit": limit,
+            "present_threshold": present_threshold,
+            "relation_threshold": relation_threshold,
+            **parsed_filters,
+        }
+        return self._run_candidate_query(query, params)
+
     @staticmethod
-    def _parse_relation_rows(raw_rows: Any) -> list[AtomRelation]:
+    def _parse_evidence_rows(raw_rows: Any) -> list[SemanticEvidence]:
         if not isinstance(raw_rows, list):
             return []
-        result: list[AtomRelation] = []
-        seen: set[tuple[str, str, str]] = set()
+        result: list[SemanticEvidence] = []
         for row in raw_rows:
             if not isinstance(row, dict):
                 continue
-            source_atom = row.get("source_atom")
-            relation = row.get("relation")
-            target_atom = row.get("target_atom")
-            if not isinstance(source_atom, str) or not isinstance(relation, str) or not isinstance(target_atom, str):
+            evidence_id = row.get("evidence_id")
+            concept = row.get("concept")
+            status = row.get("status")
+            if not isinstance(evidence_id, str) or not isinstance(concept, str) or not isinstance(status, str):
                 continue
-            key = (source_atom, relation, target_atom)
+            confidence_raw = row.get("confidence")
+            confidence = float(confidence_raw) if isinstance(confidence_raw, (int, float)) else 0.5
+            result.append(
+                SemanticEvidence(
+                    evidence_id=evidence_id,
+                    concept=concept,
+                    status=status,
+                    confidence=confidence,
+                    patch_id=str(row.get("patch_id")) if row.get("patch_id") is not None else None,
+                    run_id=str(row.get("run_id")) if row.get("run_id") is not None else None,
+                    prompt_version=str(row.get("prompt_version")) if row.get("prompt_version") is not None else None,
+                    raw_label=str(row.get("raw_label")) if row.get("raw_label") is not None else None,
+                    evidence_text=str(row.get("evidence_text")) if row.get("evidence_text") is not None else None,
+                    location_region=(
+                        str(row.get("location_region")) if row.get("location_region") is not None else None
+                    ),
+                    bbox=[float(x) for x in row.get("bbox")] if isinstance(row.get("bbox"), list) else None,
+                    geometry_level=str(row.get("geometry_level")) if row.get("geometry_level") is not None else None,
+                    evidence_scope=str(row.get("evidence_scope")) if row.get("evidence_scope") is not None else "patch",
+                    spatial_verified=bool(row.get("spatial_verified", False)),
+                    patch_bbox=(
+                        [float(x) for x in row.get("patch_bbox")]
+                        if isinstance(row.get("patch_bbox"), list)
+                        else None
+                    ),
+                    model_version=str(row.get("model_version")) if row.get("model_version") is not None else None,
+                    source=str(row.get("source")) if row.get("source") is not None else None,
+                    clip_score=float(row["clip_score"]) if isinstance(row.get("clip_score"), (int, float)) else None,
+                    mllm_score=float(row["mllm_score"]) if isinstance(row.get("mllm_score"), (int, float)) else None,
+                    metadata_score=(
+                        float(row["metadata_score"]) if isinstance(row.get("metadata_score"), (int, float)) else None
+                    ),
+                    quality_score=(
+                        float(row["quality_score"]) if isinstance(row.get("quality_score"), (int, float)) else None
+                    ),
+                    fused_confidence=(
+                        float(row["fused_confidence"])
+                        if isinstance(row.get("fused_confidence"), (int, float))
+                        else None
+                    ),
+                    concept_type=str(row.get("concept_type")) if row.get("concept_type") is not None else None,
+                    concept_negative=bool(row.get("concept_negative")) if row.get("concept_negative") is not None else None,
+                )
+            )
+        return result
+
+    @staticmethod
+    def _parse_relation_rows(raw_rows: Any) -> list[RelationEvidence]:
+        if not isinstance(raw_rows, list):
+            return []
+        result: list[RelationEvidence] = []
+        seen: set[tuple[str, str, str, str]] = set()
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            source = row.get("source_concept")
+            relation = row.get("relation")
+            target = row.get("target_concept")
+            status = row.get("status")
+            if (
+                not isinstance(source, str)
+                or not isinstance(relation, str)
+                or not isinstance(target, str)
+                or not isinstance(status, str)
+            ):
+                continue
+            key = (source, relation, target, status)
             if key in seen:
                 continue
             seen.add(key)
             confidence_raw = row.get("confidence")
             confidence = float(confidence_raw) if isinstance(confidence_raw, (int, float)) else None
-            provenance_raw = row.get("provenance")
-            provenance = str(provenance_raw) if provenance_raw is not None else None
             result.append(
-                AtomRelation(
-                    source_atom=source_atom,
+                RelationEvidence(
+                    source_concept=source,
                     relation=relation,
-                    target_atom=target_atom,
+                    target_concept=target,
                     confidence=confidence,
-                    provenance=provenance,
+                    provenance=str(row.get("provenance")) if row.get("provenance") is not None else None,
+                    status=status,
+                    relation_id=str(row.get("relation_id")) if row.get("relation_id") is not None else None,
+                    patch_id=str(row.get("patch_id")) if row.get("patch_id") is not None else None,
+                    source_evidence_id=(
+                        str(row.get("source_evidence_id")) if row.get("source_evidence_id") is not None else None
+                    ),
+                    target_evidence_id=(
+                        str(row.get("target_evidence_id")) if row.get("target_evidence_id") is not None else None
+                    ),
+                    source=str(row.get("source")) if row.get("source") is not None else None,
+                    evidence_text=str(row.get("evidence_text")) if row.get("evidence_text") is not None else None,
+                    run_id=str(row.get("run_id")) if row.get("run_id") is not None else None,
+                    model_version=str(row.get("model_version")) if row.get("model_version") is not None else None,
+                    evidence_level=str(row.get("evidence_level")) if row.get("evidence_level") is not None else "semantic",
+                    spatial_verified=bool(row.get("spatial_verified", False)),
+                    relation_basis=str(row.get("relation_basis")) if row.get("relation_basis") is not None else "mllm_text",
+                    geometry_level=str(row.get("geometry_level")) if row.get("geometry_level") is not None else "none",
                 )
             )
         return result
 
-    def delete_patch(self, patch_id: str, delete_orphan_atoms: bool = True) -> dict[str, object]:
+    def delete_patch(self, patch_id: str, delete_orphan_concepts: bool = True) -> dict[str, object]:
         query = """
         OPTIONAL MATCH (p:Patch {patch_id: $patch_id})
         WITH p, CASE WHEN p IS NULL THEN false ELSE true END AS patch_exists
-        OPTIONAL MATCH ()-[sr:ATOM_SPATIAL_REL {patch_id: $patch_id}]->()
-        WITH p, patch_exists, collect(sr) AS rel_edges
-        FOREACH (r IN rel_edges | DELETE r)
-        WITH p, patch_exists, size(rel_edges) AS rel_deleted
-        OPTIONAL MATCH (p)-[har:HAS_ATOM]->(a:SemanticAtom)
-        WITH p, patch_exists, rel_deleted, collect(DISTINCT a) AS linked_atoms, collect(har) AS atom_edges
-        FOREACH (r IN atom_edges | DELETE r)
-        WITH p, patch_exists, rel_deleted, size(atom_edges) AS atom_edges_deleted, linked_atoms
+        OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)
+        WITH p, patch_exists, collect(DISTINCT e) AS evidence_nodes
+        OPTIONAL MATCH ()-[r:EVIDENCE_RELATION {patch_id: $patch_id}]->()
+        WITH p, patch_exists, evidence_nodes, collect(r) AS rel_edges
+        FOREACH (edge IN rel_edges | DELETE edge)
+        WITH p, patch_exists, evidence_nodes, size(rel_edges) AS relation_edges_deleted
+        FOREACH (ev IN evidence_nodes | DETACH DELETE ev)
+        WITH p, patch_exists, relation_edges_deleted, size(evidence_nodes) AS evidence_deleted
         FOREACH (_ IN CASE WHEN p IS NULL THEN [] ELSE [1] END | DETACH DELETE p)
-        WITH patch_exists, rel_deleted, atom_edges_deleted, linked_atoms
-        UNWIND linked_atoms AS atom
-        WITH patch_exists, rel_deleted, atom_edges_deleted, collect(DISTINCT atom) AS atoms
-        FOREACH (a IN CASE WHEN $delete_orphan_atoms THEN atoms ELSE [] END |
-            FOREACH (_ IN CASE WHEN EXISTS { MATCH (:Patch)-[:HAS_ATOM]->(a) } THEN [] ELSE [1] END |
-                DETACH DELETE a
-            )
-        )
-        RETURN patch_exists, rel_deleted, atom_edges_deleted
+        WITH patch_exists, relation_edges_deleted, evidence_deleted
+        OPTIONAL MATCH (c:Concept)
+        WHERE $delete_orphan_concepts = true AND NOT EXISTS { MATCH (:SemanticEvidence)-[:OF_CONCEPT]->(c) }
+        WITH patch_exists, relation_edges_deleted, evidence_deleted, collect(c) AS orphan_concepts
+        FOREACH (c IN orphan_concepts | DETACH DELETE c)
+        RETURN patch_exists, relation_edges_deleted, evidence_deleted, size(orphan_concepts) AS concepts_deleted
         """
         with self._driver.session(database=self._database) as session:
             row = session.run(
                 query,
-                {"patch_id": patch_id, "delete_orphan_atoms": delete_orphan_atoms},
+                {"patch_id": patch_id, "delete_orphan_concepts": delete_orphan_concepts},
             ).single()
         if row is None:
-            return {"patch_deleted": False, "relations_deleted": 0, "atom_edges_deleted": 0}
+            return {
+                "patch_deleted": False,
+                "relations_deleted": 0,
+                "evidence_deleted": 0,
+                "concepts_deleted": 0,
+            }
         return {
             "patch_deleted": bool(row.get("patch_exists")),
-            "relations_deleted": int(row.get("rel_deleted") or 0),
-            "atom_edges_deleted": int(row.get("atom_edges_deleted") or 0),
+            "relations_deleted": int(row.get("relation_edges_deleted") or 0),
+            "evidence_deleted": int(row.get("evidence_deleted") or 0),
+            "concepts_deleted": int(row.get("concepts_deleted") or 0),
         }
 
     def close(self) -> None:

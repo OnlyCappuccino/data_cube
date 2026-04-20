@@ -3,10 +3,11 @@
 本仓库实现了一个面向生产形态的语义 Data Cube 原型，核心能力包括：
 
 - 异步入库链路：由 manifest 驱动，将样本索引到图谱控制面。
-- 异步查询链路：任务解构 -> CLIP 文本向量对齐原子语义节点 -> 图谱硬过滤 -> CLIP 重排 -> 返回 UUID。
+- 异步查询链路：任务解构 -> CLIP 文本向量对齐本体概念 -> Patch 级语义证据过滤 -> CLIP 重排 -> 返回 UUID。
 - 控制面与数据面解耦：物理张量数据保留在 `npy/zarr`，语义与检索逻辑落在 Neo4j。
 - 真实 Data Cube：入库时将样本写入本地 Zarr 立方体，支持按 `patch_id` 读取数组与预览。
 - 入库三阶段处理：`ARD/去云 -> 时空 gridding -> Zarr + STAC 索引`。
+- 证据图口径：当前实现为 `Patch -> SemanticEvidence -> Concept`，关系为“弱语义关系证据”，不声明对象级几何事实。
 
 ## 架构说明
 
@@ -31,11 +32,11 @@
     - `格式与索引`：写入 Zarr patch，并写入本地 STAC-like 目录索引。
 - `model-gateway` 服务：
   - `MM-Text`：任务解构（可接真实本地多模态模型）。
-  - `MM-Vision`：原子语义提取（可接真实本地多模态模型）。
+  - `MM-Vision`：Patch 级语义证据提取（可接真实本地多模态模型）。
   - `CLIP`：图像/文本向量生成（可接真实本地 CLIP 服务）。
 - `neo4j`：
-  - 存储语义图谱节点关系、`Patch.embedding` 与 `SemanticAtom.embedding`。
-  - 使用原生向量索引（`patch_embedding_index`、`atom_embedding_index`）。
+  - 存储语义证据图关系、`Patch.embedding` 与 `Concept.embedding`。
+  - 使用原生向量索引（`patch_embedding_index`、`concept_embedding_index`）。
 
 ## 快速开始（Docker Compose）
 

@@ -1,0 +1,165 @@
+﻿{
+  "version": 1,
+  "concepts": [
+    {
+      "name": "water_body",
+      "aliases": ["water", "surface_water", "waterbody", "水体", "水面"],
+      "type": "hydro",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "flood_water",
+      "aliases": ["flood", "inundation", "flooded_water", "flood_inundation", "积水", "洪水", "内涝", "洪涝水体", "淹没水体", "水淹区域"],
+      "type": "hydro",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "building",
+      "aliases": ["residence", "residences", "house", "urban_building", "建筑", "房屋", "楼房"],
+      "type": "built",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "road",
+      "aliases": ["street", "highway", "道路", "路面", "公路"],
+      "type": "transport",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "cloud",
+      "aliases": ["clouds", "cloud_cover", "云", "云层"],
+      "type": "artifact",
+      "negative": true,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "shadow",
+      "aliases": ["cloud_shadow", "terrain_shadow", "阴影", "云影"],
+      "type": "artifact",
+      "negative": true,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "dark_roof",
+      "aliases": ["dark_building_roof", "dark_surface", "深色屋顶", "黑色屋顶"],
+      "type": "artifact",
+      "negative": true,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "vegetation",
+      "aliases": ["greenery", "plant", "植被", "绿地"],
+      "type": "landcover",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "forest",
+      "aliases": ["woodland", "树林", "森林"],
+      "type": "landcover",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "farmland",
+      "aliases": ["crop", "agriculture", "农田", "耕地"],
+      "type": "landcover",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "wetland",
+      "aliases": ["marsh", "swamp", "湿地"],
+      "type": "landcover",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "urban_area",
+      "aliases": ["urban", "city", "城区", "城市"],
+      "type": "built",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "bare_soil",
+      "aliases": ["soil", "裸地", "裸土"],
+      "type": "landcover",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "snow_ice",
+      "aliases": ["snow", "ice", "积雪", "冰雪"],
+      "type": "cryosphere",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "river",
+      "aliases": ["river_channel", "河流", "河道"],
+      "type": "hydro",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "lake",
+      "aliases": ["lake_water", "湖泊", "湖"],
+      "type": "hydro",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    },
+    {
+      "name": "reservoir",
+      "aliases": ["water_reservoir", "水库"],
+      "type": "hydro",
+      "negative": false,
+      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+    }
+  ],
+  "relations": {
+    "weak_semantic": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"],
+    "future_geometric": ["intersects", "overlaps", "inside", "contains", "adjacent_to"]
+  },
+  "relation_rules": [
+    {
+      "source": "water_body",
+      "relation": "suspected_inundation",
+      "target": "building"
+    },
+    {
+      "source": "water_body",
+      "relation": "suspected_inundation",
+      "target": "road"
+    },
+    {
+      "source": "flood_water",
+      "relation": "suspected_inundation",
+      "target": "building"
+    },
+    {
+      "source": "flood_water",
+      "relation": "suspected_inundation",
+      "target": "road"
+    },
+    {
+      "source": "shadow",
+      "relation": "possible_confusion_with",
+      "target": "water_body"
+    },
+    {
+      "source": "dark_roof",
+      "relation": "possible_confusion_with",
+      "target": "water_body"
+    },
+    {
+      "source": "cloud",
+      "relation": "possible_confusion_with",
+      "target": "shadow"
+    }
+  ]
+}

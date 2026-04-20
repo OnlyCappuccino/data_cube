@@ -3,109 +3,69 @@
 import re
 from typing import Any
 
-from app.domain import AtomRelation
-
-CONTROLLED_ATOMS: set[str] = {
-    "water_body",
-    "building",
-    "road",
-    "vegetation",
-    "forest",
-    "farmland",
-    "wetland",
-    "cloud",
-    "shadow",
-    "bare_soil",
-    "snow_ice",
-    "urban_area",
-    "river",
-    "lake",
-    "reservoir",
-}
+from app.domain import RelationEvidence
 
 CONTROLLED_RELATIONS: set[str] = {
-    "inundates",
-    "adjacent_to",
-    "overlaps",
-    "inside",
-    "contains",
-    "near",
+    "cooccurs_with",
+    "visually_associated_with",
+    "contextually_related_to",
+    "suspected_inundation",
+    "near_uncertain",
+    "possible_confusion_with",
 }
-
-ATOM_ALIAS_MAP: dict[str, str] = {
-    "water": "water_body",
-    "flood": "water_body",
-    "flooded": "water_body",
-    "inundation": "water_body",
-    "water_b": "water_body",
-    "waterbody": "water_body",
-    "river": "river",
-    "lake": "lake",
-    "reservoir": "reservoir",
-    "building": "building",
-    "built_up": "urban_area",
-    "urban": "urban_area",
-    "urban_area": "urban_area",
-    "road": "road",
-    "street": "road",
-    "vegetation": "vegetation",
-    "forest": "forest",
-    "crop": "farmland",
-    "farmland": "farmland",
-    "wetland": "wetland",
-    "cloud": "cloud",
-    "clouds": "cloud",
-    "shadow": "shadow",
-    "snow": "snow_ice",
-    "ice": "snow_ice",
-    "soil": "bare_soil",
-}
-
-# Tokens that are usually product/file identifiers rather than semantic atoms.
-NON_SEMANTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^s\d[a-z]?$", re.IGNORECASE),            # s2a / s2b
-    re.compile(r"^msil\d[a-z]?$", re.IGNORECASE),         # msil2a
-    re.compile(r"^t\d{2}[a-z]{3}$", re.IGNORECASE),       # t50tmk
-    re.compile(r"^r\d{3}$", re.IGNORECASE),               # r075
-    re.compile(r"^b\d{1,2}$", re.IGNORECASE),             # b02/b08
-    re.compile(r"^\d{6,}$"),                              # long numeric ids
-)
 
 RELATION_ALIAS_MAP: dict[str, str] = {
-    "inundates": "inundates",
-    "floods": "inundates",
-    "flooded": "inundates",
-    "covers": "inundates",
-    "submerges": "inundates",
-    "adjacent_to": "adjacent_to",
-    "next_to": "adjacent_to",
-    "touches": "adjacent_to",
-    "overlaps": "overlaps",
-    "inside": "inside",
-    "within": "inside",
-    "contains": "contains",
-    "near": "near",
+    "cooccurs_with": "cooccurs_with",
+    "co_occurs_with": "cooccurs_with",
+    "cooccur_with": "cooccurs_with",
+    "cooccurrence": "cooccurs_with",
+    "visually_associated_with": "visually_associated_with",
+    "visual_association": "visually_associated_with",
+    "contextually_related_to": "contextually_related_to",
+    "context_related": "contextually_related_to",
+    "suspected_inundation": "suspected_inundation",
+    "inundates": "suspected_inundation",
+    "floods": "suspected_inundation",
+    "flooded": "suspected_inundation",
+    "submerges": "suspected_inundation",
+    "near_uncertain": "near_uncertain",
+    "adjacent_to": "near_uncertain",
+    "next_to": "near_uncertain",
+    "touches": "near_uncertain",
+    "near": "near_uncertain",
+    "possible_confusion_with": "possible_confusion_with",
+    "confusable_with": "possible_confusion_with",
+    "overlaps": "visually_associated_with",
+    "inside": "contextually_related_to",
+    "within": "contextually_related_to",
+    "contains": "contextually_related_to",
+    "intersects": "visually_associated_with",
 }
 
 REVERSE_RELATION_MAP: dict[str, str] = {
-    "inundated_by": "inundates",
-    "covered_by": "inundates",
-    "inside_of": "contains",
+    "inundated_by": "suspected_inundation",
+    "inside_of": "contextually_related_to",
 }
 
-RELATION_HINT_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, str, str]], ...] = (
-    (
-        re.compile(r"(水体|积水|洪水|flood|inundat).*(建筑|building)", re.IGNORECASE),
-        ("water_body", "inundates", "building"),
-    ),
-    (
-        re.compile(r"(水体|积水|洪水|flood|inundat).*(道路|路面|road|street)", re.IGNORECASE),
-        ("water_body", "inundates", "road"),
-    ),
-    (
-        re.compile(r"(云|云层|cloud).*(阴影|shadow)", re.IGNORECASE),
-        ("cloud", "adjacent_to", "shadow"),
-    ),
+FLOOD_HINT_PATTERN = re.compile(
+    r"(积水|洪水|内涝|淹没|flood|inundat)",
+    re.IGNORECASE,
+)
+WATER_HINT_PATTERN = re.compile(
+    r"(水体|水面|water_body|surface_water|waterbody|\bwater\b)",
+    re.IGNORECASE,
+)
+BUILDING_HINT_PATTERN = re.compile(
+    r"(建筑|楼房|房屋|building|residence|residences)",
+    re.IGNORECASE,
+)
+ROAD_HINT_PATTERN = re.compile(
+    r"(道路|路面|公路|road|street|highway)",
+    re.IGNORECASE,
+)
+CLOUD_SHADOW_HINT_PATTERN = re.compile(
+    r"(云|云层|cloud).*(阴影|shadow)",
+    re.IGNORECASE,
 )
 
 
@@ -116,54 +76,42 @@ def normalize_token(text: Any) -> str:
     return token
 
 
-def canonicalize_atom(raw: Any) -> str | None:
-    token = normalize_token(raw)
-    if not token:
-        return None
-    if token in CONTROLLED_ATOMS:
-        return token
-    if token in ATOM_ALIAS_MAP:
-        return ATOM_ALIAS_MAP[token]
-    for alias, canonical in ATOM_ALIAS_MAP.items():
-        if alias and alias in token:
-            return canonical
-    # Hybrid mode: keep out-of-vocabulary semantic-like atoms instead of dropping.
-    if _is_open_vocab_atom(token):
-        return token
-    return None
+def has_flood_intent(query_text: str) -> bool:
+    return FLOOD_HINT_PATTERN.search(query_text or "") is not None
 
 
-def _is_open_vocab_atom(token: str) -> bool:
-    if len(token) < 2 or len(token) > 64:
-        return False
-    if token.isdigit():
-        return False
-    # At least one latin letter or Chinese character.
-    if not re.search(r"[a-z\u4e00-\u9fff]", token, flags=re.IGNORECASE):
-        return False
-    for pattern in NON_SEMANTIC_PATTERNS:
-        if pattern.match(token):
-            return False
-    return True
-
-
-def canonicalize_atoms(raw_atoms: list[str]) -> tuple[list[str], list[str]]:
-    canonical: list[str] = []
-    dropped: list[str] = []
+def normalize_required_concepts_for_query_intent(
+    query_text: str,
+    required_concepts: list[str],
+    excluded_concepts: list[str] | None = None,
+) -> list[str]:
+    cleaned: list[str] = []
     seen: set[str] = set()
-    for raw in raw_atoms:
-        item = canonicalize_atom(raw)
-        if item is None:
-            dropped.append(str(raw))
+    for item in required_concepts:
+        token = normalize_token(item)
+        if not token or token in seen:
             continue
-        if item in seen:
-            continue
-        seen.add(item)
-        canonical.append(item)
-    return canonical, dropped
+        seen.add(token)
+        cleaned.append(token)
+
+    if not has_flood_intent(query_text):
+        return cleaned
+
+    excluded: set[str] = set()
+    if excluded_concepts:
+        excluded = {
+            normalize_token(item)
+            for item in excluded_concepts
+            if normalize_token(item)
+        }
+
+    adjusted = [item for item in cleaned if item != "water_body"]
+    if "flood_water" not in adjusted and "flood_water" not in excluded:
+        adjusted.append("flood_water")
+    return adjusted
 
 
-def _canonicalize_relation_token(raw: Any) -> tuple[str | None, bool]:
+def canonicalize_relation_token(raw: Any) -> tuple[str | None, bool]:
     token = normalize_token(raw)
     if not token:
         return None, False
@@ -174,40 +122,62 @@ def _canonicalize_relation_token(raw: Any) -> tuple[str | None, bool]:
     if token in REVERSE_RELATION_MAP:
         return REVERSE_RELATION_MAP[token], True
     if "inund" in token or "flood" in token or "淹" in token or "洪" in token:
-        return "inundates", False
+        return "suspected_inundation", False
+    if "shadow" in token or "cloud" in token or "阴影" in token or "云" in token:
+        return "possible_confusion_with", False
     return None, False
 
 
 def canonicalize_relation(
-    source_atom: Any,
+    source_concept: Any,
     relation: Any,
-    target_atom: Any,
+    target_concept: Any,
     confidence: float | None = None,
     provenance: str | None = None,
-) -> AtomRelation | None:
-    src = canonicalize_atom(source_atom)
-    tgt = canonicalize_atom(target_atom)
-    rel, reverse = _canonicalize_relation_token(relation)
-    if src is None or tgt is None or rel is None:
+    status: str = "present",
+) -> RelationEvidence | None:
+    src = normalize_token(source_concept)
+    tgt = normalize_token(target_concept)
+    relation_token = normalize_token(relation)
+    if relation_token == "covers":
+        rel = "suspected_inundation" if src in {"water_body", "flood_water"} else "contextually_related_to"
+        reverse = False
+    elif relation_token == "covered_by":
+        rel = "suspected_inundation" if tgt in {"water_body", "flood_water"} else "contextually_related_to"
+        reverse = True
+    else:
+        rel, reverse = canonicalize_relation_token(relation)
+    if not src or not tgt or rel is None:
         return None
     if reverse:
         src, tgt = tgt, src
-    if src == tgt and rel == "inundates":
+    if src == tgt and rel == "suspected_inundation":
         return None
-    return AtomRelation(
-        source_atom=src,
+    relation_basis = "metadata" if (provenance or "").lower() == "metadata" else "mllm_text"
+    return RelationEvidence(
+        source_concept=src,
         relation=rel,
-        target_atom=tgt,
+        target_concept=tgt,
         confidence=confidence,
         provenance=provenance,
+        status=status,
+        evidence_level="semantic",
+        spatial_verified=False,
+        relation_basis=relation_basis,
+        geometry_level="none",
     )
 
 
-def dedupe_relations(relations: list[AtomRelation]) -> list[AtomRelation]:
-    out: list[AtomRelation] = []
-    seen: set[tuple[str, str, str]] = set()
+def dedupe_relations(relations: list[RelationEvidence]) -> list[RelationEvidence]:
+    out: list[RelationEvidence] = []
+    seen: set[tuple[str, str, str, str]] = set()
     for rel in relations:
-        key = (rel.source_atom, rel.relation, rel.target_atom)
+        key = (
+            rel.source_concept,
+            rel.relation,
+            rel.target_concept,
+            rel.status,
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -215,31 +185,38 @@ def dedupe_relations(relations: list[AtomRelation]) -> list[AtomRelation]:
     return out
 
 
-def parse_relations_from_metadata(metadata: dict[str, Any]) -> list[AtomRelation]:
-    raw = metadata.get("spatial_relations") or metadata.get("atom_relations")
+def parse_relations_from_metadata(metadata: dict[str, Any]) -> list[RelationEvidence]:
+    raw = metadata.get("spatial_relations") or metadata.get("relation_evidence")
     if not isinstance(raw, list):
         return []
-    parsed: list[AtomRelation] = []
+    parsed: list[RelationEvidence] = []
     for item in raw:
         if isinstance(item, dict):
-            src = item.get("source_atom") or item.get("subject") or item.get("head")
-            tgt = item.get("target_atom") or item.get("object") or item.get("tail")
+            src = item.get("source_concept") or item.get("source_atom") or item.get("subject") or item.get("head")
+            tgt = item.get("target_concept") or item.get("target_atom") or item.get("object") or item.get("tail")
             rel = item.get("relation") or item.get("predicate")
             confidence_value = item.get("confidence")
-            conf = None
-            if isinstance(confidence_value, (int, float)):
-                conf = float(confidence_value)
-            normalized = canonicalize_relation(src, rel, tgt, confidence=conf, provenance="metadata")
+            conf = float(confidence_value) if isinstance(confidence_value, (int, float)) else None
+            status = normalize_token(item.get("status")) or "present"
+            normalized = canonicalize_relation(
+                src,
+                rel,
+                tgt,
+                confidence=conf,
+                provenance="metadata",
+                status=status,
+            )
             if normalized is not None:
+                normalized.relation_basis = "metadata"
                 parsed.append(normalized)
         elif isinstance(item, str):
             m = re.match(r"^\s*([^\s,]+)\s+([^\s,]+)\s+([^\s,]+)\s*$", item)
             if not m:
                 continue
             normalized = canonicalize_relation(
-                source_atom=m.group(1),
+                source_concept=m.group(1),
                 relation=m.group(2),
-                target_atom=m.group(3),
+                target_concept=m.group(3),
                 provenance="metadata",
             )
             if normalized is not None:
@@ -247,55 +224,71 @@ def parse_relations_from_metadata(metadata: dict[str, Any]) -> list[AtomRelation
     return dedupe_relations(parsed)
 
 
-def infer_relations_from_atoms(atoms: list[str], query_hint: str | None = None) -> list[AtomRelation]:
-    atom_set = set(atoms)
-    inferred: list[AtomRelation] = []
-    if "water_body" in atom_set and "building" in atom_set:
-        inferred.append(
-            AtomRelation(
-                source_atom="water_body",
-                relation="inundates",
-                target_atom="building",
-                confidence=0.55,
-                provenance="heuristic_cooccur",
-            )
-        )
-    if "water_body" in atom_set and "road" in atom_set:
-        inferred.append(
-            AtomRelation(
-                source_atom="water_body",
-                relation="inundates",
-                target_atom="road",
-                confidence=0.5,
-                provenance="heuristic_cooccur",
-            )
-        )
-    if query_hint:
-        for pattern, (src, rel, tgt) in RELATION_HINT_PATTERNS:
-            if pattern.search(query_hint):
-                inferred.append(
-                    AtomRelation(
-                        source_atom=src,
-                        relation=rel,
-                        target_atom=tgt,
-                        confidence=0.8,
-                        provenance="query_hint",
-                    )
-                )
-    return dedupe_relations(inferred)
+def parse_relation_constraints_from_query_text(query_text: str) -> list[RelationEvidence]:
+    constraints: list[RelationEvidence] = []
 
+    has_flood = FLOOD_HINT_PATTERN.search(query_text) is not None
+    has_water = WATER_HINT_PATTERN.search(query_text) is not None
+    has_building = BUILDING_HINT_PATTERN.search(query_text) is not None
+    has_road = ROAD_HINT_PATTERN.search(query_text) is not None
 
-def parse_relation_constraints_from_query_text(query_text: str) -> list[AtomRelation]:
-    constraints: list[AtomRelation] = []
-    for pattern, (src, rel, tgt) in RELATION_HINT_PATTERNS:
-        if pattern.search(query_text):
-            constraints.append(
-                AtomRelation(
-                    source_atom=src,
-                    relation=rel,
-                    target_atom=tgt,
-                    confidence=None,
-                    provenance="query_text",
-                )
-            )
+    # Flood/inundation intent has higher priority and maps to flood_water.
+    if has_flood and has_building:
+        rel_obj = canonicalize_relation(
+            source_concept="flood_water",
+            relation="suspected_inundation",
+            target_concept="building",
+            confidence=None,
+            provenance="query_text",
+            status="uncertain",
+        )
+        if rel_obj is not None:
+            constraints.append(rel_obj)
+    if has_flood and has_road:
+        rel_obj = canonicalize_relation(
+            source_concept="flood_water",
+            relation="suspected_inundation",
+            target_concept="road",
+            confidence=None,
+            provenance="query_text",
+            status="uncertain",
+        )
+        if rel_obj is not None:
+            constraints.append(rel_obj)
+
+    # Only use generic water hints when no flood intent is present.
+    if not has_flood and has_water and has_building:
+        rel_obj = canonicalize_relation(
+            source_concept="water_body",
+            relation="visually_associated_with",
+            target_concept="building",
+            confidence=None,
+            provenance="query_text",
+            status="uncertain",
+        )
+        if rel_obj is not None:
+            constraints.append(rel_obj)
+    if not has_flood and has_water and has_road:
+        rel_obj = canonicalize_relation(
+            source_concept="water_body",
+            relation="cooccurs_with",
+            target_concept="road",
+            confidence=None,
+            provenance="query_text",
+            status="uncertain",
+        )
+        if rel_obj is not None:
+            constraints.append(rel_obj)
+
+    if CLOUD_SHADOW_HINT_PATTERN.search(query_text):
+        rel_obj = canonicalize_relation(
+            source_concept="cloud",
+            relation="possible_confusion_with",
+            target_concept="shadow",
+            confidence=None,
+            provenance="query_text",
+            status="uncertain",
+        )
+        if rel_obj is not None:
+            constraints.append(rel_obj)
     return dedupe_relations(constraints)

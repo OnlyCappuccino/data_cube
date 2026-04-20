@@ -5,23 +5,23 @@ import io
 import json
 import logging
 import mimetypes
-import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.domain import AtomRelation
+from app.domain import RelationEvidence, SemanticEvidence
 from app.services.semantic_graph import (
-    canonicalize_atom,
-    canonicalize_atoms,
     canonicalize_relation,
     dedupe_relations,
+    normalize_token,
+    normalize_required_concepts_for_query_intent,
     parse_relation_constraints_from_query_text,
 )
 
@@ -65,18 +65,57 @@ class GatewayRuntimeSettings(BaseSettings):
 
 
 class DecomposeOutput(BaseModel):
-    required_atoms: list[str] = Field(default_factory=list)
-    excluded_atoms: list[str] = Field(default_factory=list)
+    required_concepts: list[str] = Field(default_factory=list)
+    excluded_concepts: list[str] = Field(default_factory=list)
+    unresolved_terms: list[str] = Field(default_factory=list)
     reasoning: dict[str, Any] = Field(default_factory=dict)
 
 
-class ExtractOutput(BaseModel):
-    atoms: list[str] = Field(default_factory=list)
+class EvidenceExtractOutput(BaseModel):
+    semantic_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    relation_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    unresolved_terms: list[str] = Field(default_factory=list)
     reasoning: dict[str, Any] = Field(default_factory=dict)
 
 
-class RelationExtractOutput(BaseModel):
-    relations: list[dict[str, Any]] = Field(default_factory=list)
+class RelationSchemaItem(BaseModel):
+    source_concept: str
+    relation: str
+    target_concept: str
+    confidence: float | None = None
+    status: str | None = None
+    evidence_level: str | None = None
+    spatial_verified: bool | None = None
+    relation_basis: str | None = None
+    geometry_level: str | None = None
+
+
+class DecomposeSchema(BaseModel):
+    required_concepts: list[str] = Field(default_factory=list)
+    excluded_concepts: list[str] = Field(default_factory=list)
+    unresolved_terms: list[str] = Field(default_factory=list)
+    required_relations: list[RelationSchemaItem] = Field(default_factory=list)
+    excluded_relations: list[RelationSchemaItem] = Field(default_factory=list)
+    reasoning: dict[str, Any] = Field(default_factory=dict)
+
+
+class SemanticEvidenceSchemaItem(BaseModel):
+    concept: str
+    status: str = "uncertain"
+    confidence: float = 0.5
+    evidence_text: str | None = None
+    raw_label: str | None = None
+    location_region: str | None = None
+    evidence_scope: str | None = None
+    geometry_level: str | None = None
+    spatial_verified: bool | None = None
+    patch_bbox: list[float] | None = None
+
+
+class EvidenceExtractSchema(BaseModel):
+    semantic_evidence: list[SemanticEvidenceSchemaItem] = Field(default_factory=list)
+    relation_evidence: list[RelationSchemaItem] = Field(default_factory=list)
+    unresolved_terms: list[str] = Field(default_factory=list)
     reasoning: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -101,10 +140,13 @@ class RealModelGatewayBackend:
     def decompose_task(self, text: str) -> dict[str, Any]:
         prompt = (
             "You are a geospatial semantic parser. Return JSON only with keys: "
-            "required_atoms (string[]), excluded_atoms (string[]), "
+            "required_concepts (string[]), excluded_concepts (string[]), unresolved_terms (string[]), "
             "required_relations (object[]), excluded_relations (object[]), reasoning (object). "
-            "Relation object keys: source_atom, relation, target_atom, confidence (optional). "
-            "Atoms must be concise snake_case semantic tags."
+            "Relation object keys: source_concept, relation, target_concept, confidence (optional). "
+            "Concept tokens must be concise snake_case tags. "
+            "Use weak semantic relation names only: "
+            "cooccurs_with, visually_associated_with, contextually_related_to, "
+            "suspected_inundation, near_uncertain, possible_confusion_with."
         )
         payload = self._call_chat_completion(
             base_url=self.settings.mm_text_base_url,
@@ -117,14 +159,38 @@ class RealModelGatewayBackend:
             ],
         )
         raw_content = self._extract_chat_content(payload)
-        parsed = self._parse_json_content(raw_content)
-        required_atoms, dropped_required = canonicalize_atoms(
-            [self._normalize_atom(x) for x in parsed.get("required_atoms", [])]
+        parsed = self._parse_json_with_repair(
+            raw_content,
+            schema_hint=(
+                "{\"required_concepts\":[],\"excluded_concepts\":[],\"unresolved_terms\":[],"
+                "\"required_relations\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\"}],"
+                "\"excluded_relations\":[],\"reasoning\":{}}"
+            ),
+            base_url=self.settings.mm_text_base_url,
+            api_key=self.settings.mm_text_api_key,
+            model=self.settings.mm_text_model,
+            timeout=self.settings.mm_text_timeout_seconds,
         )
-        excluded_atoms, dropped_excluded = canonicalize_atoms(
-            [self._normalize_atom(x) for x in parsed.get("excluded_atoms", [])]
+        try:
+            parsed = DecomposeSchema.model_validate(parsed).model_dump()
+        except ValidationError as exc:
+            logger.warning("decompose_task schema validation failed, fallback to empty concepts: %s", exc)
+            parsed = {
+                "required_concepts": [],
+                "excluded_concepts": [],
+                "unresolved_terms": [],
+                "required_relations": [],
+                "excluded_relations": [],
+                "reasoning": {"fallback": "schema_validation_failed"},
+            }
+        required_concepts = self._normalize_concepts(parsed.get("required_concepts"))
+        excluded_concepts = self._normalize_concepts(parsed.get("excluded_concepts"))
+        required_concepts = normalize_required_concepts_for_query_intent(
+            query_text=text,
+            required_concepts=required_concepts,
+            excluded_concepts=excluded_concepts,
         )
-
+        unresolved_terms = self._normalize_terms(parsed.get("unresolved_terms"))
         required_relations = self._normalize_relation_items(parsed.get("required_relations"), provenance="mm_text")
         excluded_relations = self._normalize_relation_items(parsed.get("excluded_relations"), provenance="mm_text")
         if not required_relations:
@@ -132,12 +198,11 @@ class RealModelGatewayBackend:
 
         output = DecomposeOutput.model_validate(
             {
-                "required_atoms": required_atoms,
-                "excluded_atoms": excluded_atoms,
+                "required_concepts": required_concepts,
+                "excluded_concepts": excluded_concepts,
+                "unresolved_terms": unresolved_terms,
                 "reasoning": {
                     **(parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {}),
-                    "dropped_required_atoms": dropped_required,
-                    "dropped_excluded_atoms": dropped_excluded,
                 },
             }
         )
@@ -146,18 +211,25 @@ class RealModelGatewayBackend:
         result["excluded_relations"] = [self._relation_to_payload(item) for item in excluded_relations]
         return result
 
-    def extract_atomic_semantics(
+    def extract_semantic_evidence(
         self,
         image_uri: str,
         metadata: dict[str, Any],
+        candidate_concepts: list[str],
     ) -> dict[str, Any]:
         prompt = (
             "You are a geospatial vision parser. Return JSON only with keys: "
-            "atoms (string[]) and reasoning (object). "
-            "Atoms must be concise snake_case semantic tags."
+            "semantic_evidence (object[]), relation_evidence (object[]), unresolved_terms (string[]), reasoning (object). "
+            "Input candidate concepts are closed-world choices. "
+            "Each semantic evidence object keys: concept, status(present|absent|uncertain), confidence, evidence_text(optional), raw_label(optional), location_region(optional). "
+            "Each relation evidence object keys: source_concept, relation, target_concept, status(present|absent|uncertain), confidence(optional). "
+            "Relations are weak semantic evidence only; do not output geometric/topology facts. "
+            "Use relation names only from: cooccurs_with, visually_associated_with, contextually_related_to, "
+            "suspected_inundation, near_uncertain, possible_confusion_with."
         )
         image_url = self._to_image_data_url_if_local(image_uri)
         metadata_text = json.dumps(metadata, ensure_ascii=False)
+        candidates_text = json.dumps(candidate_concepts, ensure_ascii=False)
 
         payload = self._call_chat_completion(
             base_url=self.settings.mm_vision_base_url,
@@ -171,7 +243,7 @@ class RealModelGatewayBackend:
                     "content": [
                         {
                             "type": "text",
-                            "text": f"metadata={metadata_text}",
+                            "text": f"candidate_concepts={candidates_text}\nmetadata={metadata_text}",
                         },
                         {"type": "image_url", "image_url": {"url": image_url}},
                     ],
@@ -179,58 +251,38 @@ class RealModelGatewayBackend:
             ],
         )
         raw_content = self._extract_chat_content(payload)
-        parsed = self._parse_json_content(raw_content)
-        canonical_atoms, dropped = canonicalize_atoms(
-            [self._normalize_atom(x) for x in parsed.get("atoms", [])]
+        try:
+            parsed = self._parse_json_with_repair(
+                raw_content,
+                schema_hint=(
+                    "{\"semantic_evidence\":[{\"concept\":\"\",\"status\":\"uncertain\",\"confidence\":0.5}],"
+                    "\"relation_evidence\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\","
+                    "\"status\":\"uncertain\",\"confidence\":0.5}],\"unresolved_terms\":[],\"reasoning\":{}}"
+                ),
+                base_url=self.settings.mm_vision_base_url,
+                api_key=self.settings.mm_vision_api_key,
+                model=self.settings.mm_vision_model,
+                timeout=self.settings.mm_vision_timeout_seconds,
+            )
+            parsed = EvidenceExtractSchema.model_validate(parsed).model_dump()
+        except Exception as exc:
+            logger.warning("extract_semantic_evidence parse/validation failed, fallback to CLIP-only evidence: %s", exc)
+            return self._clip_only_evidence_fallback(
+                candidate_concepts=candidate_concepts,
+                reason=f"mllm_parse_failed:{exc}",
+            )
+        evidence = self._normalize_semantic_evidence_items(
+            parsed.get("semantic_evidence"),
+            candidate_concepts=candidate_concepts,
+            provenance="mm_vision",
         )
-        output = ExtractOutput.model_validate(
+        relations = self._normalize_relation_items(parsed.get("relation_evidence"), provenance="mm_vision")
+        unresolved_terms = self._normalize_terms(parsed.get("unresolved_terms"))
+        output = EvidenceExtractOutput.model_validate(
             {
-                "atoms": canonical_atoms,
-                "reasoning": {
-                    **(parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {}),
-                    "dropped_atoms": dropped,
-                },
-            }
-        )
-        return output.model_dump()
-
-    def extract_atom_relations(
-        self,
-        image_uri: str,
-        metadata: dict[str, Any],
-        atoms: list[str],
-    ) -> dict[str, Any]:
-        prompt = (
-            "You are a geospatial scene relation parser. Return JSON only with keys: "
-            "relations (object[]) and reasoning (object). "
-            "Each relation object must have source_atom, relation, target_atom, confidence(optional). "
-            "Use concise snake_case relation names like inundates, adjacent_to, overlaps, inside, contains, near."
-        )
-        image_url = self._to_image_data_url_if_local(image_uri)
-        metadata_text = json.dumps(metadata, ensure_ascii=False)
-        atoms_text = json.dumps(atoms, ensure_ascii=False)
-        payload = self._call_chat_completion(
-            base_url=self.settings.mm_vision_base_url,
-            api_key=self.settings.mm_vision_api_key,
-            model=self.settings.mm_vision_model,
-            timeout=self.settings.mm_vision_timeout_seconds,
-            messages=[
-                {"role": "system", "content": prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": f"known_atoms={atoms_text}\nmetadata={metadata_text}"},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                },
-            ],
-        )
-        raw_content = self._extract_chat_content(payload)
-        parsed = self._parse_json_content(raw_content)
-        relations = self._normalize_relation_items(parsed.get("relations"), provenance="mm_vision")
-        output = RelationExtractOutput.model_validate(
-            {
-                "relations": [self._relation_to_payload(rel) for rel in relations],
+                "semantic_evidence": [self._semantic_evidence_to_payload(item) for item in evidence],
+                "relation_evidence": [self._relation_to_payload(rel) for rel in relations],
+                "unresolved_terms": unresolved_terms,
                 "reasoning": parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {},
             }
         )
@@ -666,45 +718,288 @@ class RealModelGatewayBackend:
                 return parsed
         raise RuntimeError("Unable to parse JSON object from model response.")
 
-    @staticmethod
-    def _normalize_atom(raw: Any) -> str:
-        text = str(raw).strip().lower()
-        text = re.sub(r"[^a-z0-9_]+", "_", text)
-        text = re.sub(r"_+", "_", text).strip("_")
-        return text
+    def _parse_json_with_repair(
+        self,
+        text: str,
+        schema_hint: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        try:
+            return self._parse_json_content(text)
+        except Exception as first_error:
+            repaired_text = self._repair_json_text(
+                raw_text=text,
+                schema_hint=schema_hint,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                timeout=timeout,
+            )
+            try:
+                return self._parse_json_content(repaired_text)
+            except Exception as second_error:
+                raise RuntimeError(
+                    f"JSON parse failed after repair. first={first_error}; second={second_error}"
+                ) from second_error
+
+    def _repair_json_text(
+        self,
+        raw_text: str,
+        schema_hint: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float,
+    ) -> str:
+        payload = self._call_chat_completion(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            timeout=timeout,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a strict JSON repair engine. Return JSON only. "
+                        "Do not add markdown fences, comments, or prose."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Repair this malformed JSON according to schema hint.\n"
+                        f"schema_hint={schema_hint}\n"
+                        f"raw={raw_text}"
+                    ),
+                },
+            ],
+        )
+        return self._extract_chat_content(payload)
+
+    def _clip_only_evidence_fallback(
+        self,
+        candidate_concepts: list[str],
+        reason: str,
+    ) -> dict[str, Any]:
+        ts = time.time_ns()
+        semantic_items = [
+            {
+                "evidence_id": f"clip-fallback-{concept}-{ts}",
+                "concept": concept,
+                "status": "uncertain",
+                "confidence": 0.5,
+                "source": "clip_only_fallback",
+                "evidence_text": reason,
+                "evidence_scope": "patch",
+                "geometry_level": "none",
+                "spatial_verified": False,
+                "patch_bbox": None,
+            }
+            for concept in candidate_concepts
+        ]
+        return EvidenceExtractOutput(
+            semantic_evidence=semantic_items,
+            relation_evidence=[],
+            unresolved_terms=[],
+            reasoning={"fallback": "clip_only", "reason": reason},
+        ).model_dump()
 
     @staticmethod
-    def _relation_to_payload(item: AtomRelation) -> dict[str, Any]:
+    def _relation_to_payload(item: RelationEvidence) -> dict[str, Any]:
         return {
-            "source_atom": item.source_atom,
+            "source_concept": item.source_concept,
             "relation": item.relation,
-            "target_atom": item.target_atom,
+            "target_concept": item.target_concept,
             "confidence": item.confidence,
             "provenance": item.provenance,
+            "status": item.status,
+            "relation_id": item.relation_id,
+            "patch_id": item.patch_id,
+            "source_evidence_id": item.source_evidence_id,
+            "target_evidence_id": item.target_evidence_id,
+            "source": item.source,
+            "evidence_text": item.evidence_text,
+            "run_id": item.run_id,
+            "model_version": item.model_version,
+            "evidence_level": item.evidence_level,
+            "spatial_verified": item.spatial_verified,
+            "relation_basis": item.relation_basis,
+            "geometry_level": item.geometry_level,
         }
 
-    def _normalize_relation_items(self, raw: Any, provenance: str) -> list[AtomRelation]:
+    @staticmethod
+    def _semantic_evidence_to_payload(item: SemanticEvidence) -> dict[str, Any]:
+        return {
+            "evidence_id": item.evidence_id,
+            "concept": item.concept,
+            "status": item.status,
+            "confidence": item.confidence,
+            "patch_id": item.patch_id,
+            "run_id": item.run_id,
+            "prompt_version": item.prompt_version,
+            "raw_label": item.raw_label,
+            "evidence_text": item.evidence_text,
+            "location_region": item.location_region,
+            "bbox": item.bbox,
+            "geometry_level": item.geometry_level,
+            "evidence_scope": item.evidence_scope,
+            "spatial_verified": item.spatial_verified,
+            "patch_bbox": item.patch_bbox,
+            "model_version": item.model_version,
+            "source": item.source,
+            "clip_score": item.clip_score,
+            "mllm_score": item.mllm_score,
+            "metadata_score": item.metadata_score,
+            "quality_score": item.quality_score,
+            "fused_confidence": item.fused_confidence,
+            "concept_type": item.concept_type,
+            "concept_negative": item.concept_negative,
+        }
+
+    @staticmethod
+    def _normalize_terms(raw: Any) -> list[str]:
         if not isinstance(raw, list):
             return []
-        out: list[AtomRelation] = []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            token = normalize_token(item)
+            if not token or token in seen:
+                continue
+            seen.add(token)
+            out.append(token)
+        return out
+
+    def _normalize_concepts(self, raw: Any) -> list[str]:
+        return self._normalize_terms(raw)
+
+    def _normalize_relation_items(self, raw: Any, provenance: str) -> list[RelationEvidence]:
+        if not isinstance(raw, list):
+            return []
+        out: list[RelationEvidence] = []
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            source = item.get("source_atom") or item.get("subject") or item.get("head")
+            source = item.get("source_concept") or item.get("source_atom") or item.get("subject") or item.get("head")
             relation = item.get("relation") or item.get("predicate")
-            target = item.get("target_atom") or item.get("object") or item.get("tail")
+            target = item.get("target_concept") or item.get("target_atom") or item.get("object") or item.get("tail")
             confidence_value = item.get("confidence")
             confidence = float(confidence_value) if isinstance(confidence_value, (int, float)) else None
+            status = normalize_token(item.get("status")) or "present"
+            basis_value = item.get("relation_basis")
+            evidence_level_value = item.get("evidence_level")
+            geometry_level_value = item.get("geometry_level")
+            spatial_verified_value = item.get("spatial_verified")
             normalized = canonicalize_relation(
-                source_atom=canonicalize_atom(source) or source,
+                source_concept=source,
                 relation=relation,
-                target_atom=canonicalize_atom(target) or target,
+                target_concept=target,
                 confidence=confidence,
                 provenance=provenance,
+                status=status,
             )
             if normalized is not None:
+                normalized.relation_id = (
+                    str(item.get("relation_id"))
+                    if item.get("relation_id") is not None
+                    else str(uuid.uuid4())
+                )
+                normalized.patch_id = str(item.get("patch_id")) if item.get("patch_id") is not None else None
+                normalized.source_evidence_id = (
+                    str(item.get("source_evidence_id"))
+                    if item.get("source_evidence_id") is not None
+                    else None
+                )
+                normalized.target_evidence_id = (
+                    str(item.get("target_evidence_id"))
+                    if item.get("target_evidence_id") is not None
+                    else None
+                )
+                normalized.source = str(item.get("source")) if item.get("source") is not None else provenance
+                normalized.evidence_text = str(item.get("evidence_text")) if item.get("evidence_text") is not None else None
+                normalized.run_id = str(item.get("run_id")) if item.get("run_id") is not None else None
+                normalized.model_version = (
+                    str(item.get("model_version")) if item.get("model_version") is not None else None
+                )
+                normalized.evidence_level = (
+                    str(evidence_level_value) if evidence_level_value is not None else "semantic"
+                )
+                normalized.spatial_verified = bool(spatial_verified_value) if spatial_verified_value is not None else False
+                normalized.relation_basis = (
+                    str(basis_value)
+                    if basis_value is not None
+                    else ("metadata" if provenance == "metadata" else "mllm_text")
+                )
+                normalized.geometry_level = (
+                    str(geometry_level_value) if geometry_level_value is not None else "none"
+                )
                 out.append(normalized)
         return dedupe_relations(out)
+
+    def _normalize_semantic_evidence_items(
+        self,
+        raw: Any,
+        candidate_concepts: list[str],
+        provenance: str,
+    ) -> list[SemanticEvidence]:
+        if not isinstance(raw, list):
+            return []
+        candidate_lookup = {normalize_token(item): normalize_token(item) for item in candidate_concepts}
+        out: list[SemanticEvidence] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            concept_raw = normalize_token(item.get("concept") or item.get("label") or item.get("name"))
+            concept = candidate_lookup.get(concept_raw)
+            if concept is None:
+                continue
+            if concept in seen:
+                continue
+            seen.add(concept)
+            status = normalize_token(item.get("status")) or "uncertain"
+            if status not in {"present", "absent", "uncertain"}:
+                status = "uncertain"
+            confidence_raw = item.get("confidence")
+            confidence = float(confidence_raw) if isinstance(confidence_raw, (int, float)) else 0.5
+            evidence_id = str(item.get("evidence_id") or f"{provenance}:{concept}:{time.time_ns()}")
+            per_item_patch_bbox = (
+                [float(x) for x in item.get("patch_bbox")]
+                if isinstance(item.get("patch_bbox"), list)
+                else None
+            )
+            geometry_level = str(item.get("geometry_level")) if item.get("geometry_level") is not None else None
+            if not geometry_level:
+                geometry_level = "patch" if per_item_patch_bbox is not None else "none"
+            out.append(
+                SemanticEvidence(
+                    evidence_id=evidence_id,
+                    concept=concept,
+                    status=status,
+                    confidence=confidence,
+                    patch_id=str(item.get("patch_id")) if item.get("patch_id") is not None else None,
+                    run_id=str(item.get("run_id")) if item.get("run_id") is not None else None,
+                    prompt_version=str(item.get("prompt_version")) if item.get("prompt_version") is not None else None,
+                    raw_label=str(item.get("raw_label")) if item.get("raw_label") is not None else concept_raw,
+                    evidence_text=str(item.get("evidence_text")) if item.get("evidence_text") is not None else None,
+                    location_region=(
+                        str(item.get("location_region")) if item.get("location_region") is not None else None
+                    ),
+                    bbox=None,
+                    geometry_level=geometry_level,
+                    evidence_scope=str(item.get("evidence_scope")) if item.get("evidence_scope") is not None else "patch",
+                    spatial_verified=bool(item.get("spatial_verified", False)),
+                    patch_bbox=per_item_patch_bbox,
+                    model_version=self.settings.mm_vision_model,
+                    source=provenance,
+                    clip_score=float(item["clip_score"]) if isinstance(item.get("clip_score"), (int, float)) else None,
+                    mllm_score=float(item["mllm_score"]) if isinstance(item.get("mllm_score"), (int, float)) else None,
+                )
+            )
+        return out
 
     @staticmethod
     def _extract_embedding(payload: dict[str, Any]) -> list[float]:

@@ -24,11 +24,11 @@ class DeleteService:
     def delete_patch(
         self,
         patch_id: str,
-        delete_orphan_atoms: bool = True,
+        delete_orphan_concepts: bool = True,
     ) -> dict[str, Any]:
         graph_result = self.graph_repository.delete_patch(
             patch_id=patch_id,
-            delete_orphan_atoms=delete_orphan_atoms,
+            delete_orphan_concepts=delete_orphan_concepts,
         )
         cube_result = self.cube_store.delete_patch(patch_id=patch_id)
         task_mapping_result = self.task_store.delete_patch_mapping(patch_id=patch_id)
@@ -44,7 +44,7 @@ class DeleteService:
         )
         return {
             "patch_id": patch_id,
-            "delete_orphan_atoms": bool(delete_orphan_atoms),
+            "delete_orphan_concepts": bool(delete_orphan_concepts),
             "graph": graph_result,
             "cube": cube_result,
             "task_mapping": task_mapping_result,

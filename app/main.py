@@ -402,12 +402,12 @@ def create_app(
     @app.delete("/v1/patches/{patch_id}")
     def delete_patch(
         patch_id: str,
-        delete_orphan_atoms: bool = Query(default=True),
+        delete_orphan_concepts: bool = Query(default=True),
     ) -> dict[str, Any]:
         service = _get_delete_service()
         return service.delete_patch(
             patch_id=patch_id,
-            delete_orphan_atoms=delete_orphan_atoms,
+            delete_orphan_concepts=delete_orphan_concepts,
         )
 
     @app.post("/v1/ingest", response_model=TaskAcceptedResponse)
@@ -454,7 +454,7 @@ def create_app(
             task_type="delete_patch",
             payload={
                 "patch_id": req.patch_id,
-                "delete_orphan_atoms": req.delete_orphan_atoms,
+                "delete_orphan_concepts": bool(req.delete_orphan_concepts),
             },
             max_attempts=req.max_attempts or settings.default_max_attempts,
         )

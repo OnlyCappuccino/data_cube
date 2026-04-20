@@ -83,6 +83,18 @@
         background: #0b1222;
       }
       .meta { padding: 9px; font-size: 12px; color: var(--muted); }
+      .pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        margin: 0 6px 6px 0;
+        border: 1px solid #334155;
+        background: #0b1222;
+      }
+      .pill.present { color: #34d399; border-color: rgba(52, 211, 153, 0.4); }
+      .pill.uncertain { color: #fbbf24; border-color: rgba(251, 191, 36, 0.4); }
+      .pill.absent { color: #f87171; border-color: rgba(248, 113, 113, 0.4); }
       pre {
         margin: 0;
         white-space: pre-wrap;
@@ -134,7 +146,7 @@
           <h2>创建查询任务</h2>
           <div class="row">
             <label for="query">查询文本</label>
-            <textarea id="query">城市内涝淹没建筑，排除云和阴影</textarea>
+            <textarea id="query">城市内涝疑似淹水建筑，排除云和阴影</textarea>
           </div>
           <div class="row">
             <label for="topk">返回数量 Top-K</label>
@@ -157,7 +169,7 @@
           </div>
           <div class="row check-row">
             <input id="delete-orphan" type="checkbox" checked />
-            <label for="delete-orphan" style="margin:0;">删除孤立原子语义节点</label>
+            <label for="delete-orphan" style="margin:0;">删除孤立概念节点</label>
           </div>
           <button id="submit-delete">提交删除</button>
           <div class="row" style="margin-top: 12px;">
@@ -256,6 +268,15 @@
         return JSON.stringify(obj, null, 2);
       }
 
+      function escapeHtml(value) {
+        return String(value ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll("\"", "&quot;")
+          .replaceAll("'", "&#39;");
+      }
+
       function stopPoll(taskId) {
         const handle = polls.get(taskId);
         if (handle) clearInterval(handle);
@@ -280,10 +301,105 @@
           const meta = document.createElement("div");
           meta.className = "meta";
           const score = typeof row.score === "number" ? row.score.toFixed(4) : "-";
+          const matchedConcepts = Array.isArray(row.matched_concepts)
+            ? row.matched_concepts.flatMap((item) =>
+                Array.isArray(item.matched_concepts)
+                  ? item.matched_concepts.map((m) => ({
+                      concept: m.concept,
+                      confidence: m.confidence,
+                      status: m.status || "present",
+                    }))
+                  : []
+              )
+            : [];
+          const semanticEvidence = Array.isArray(row.semantic_evidence) ? row.semantic_evidence.slice(0, 8) : [];
+          const relationEvidence = Array.isArray(row.relation_evidence) ? row.relation_evidence.slice(0, 4) : [];
+          const negativeEvidence = Array.isArray(row.negative_evidence) ? row.negative_evidence.slice(0, 4) : [];
+          const scoreBreakdown = row.score_breakdown || {};
+          const matchedConceptHtml =
+            matchedConcepts.length > 0
+              ? matchedConcepts
+                  .map((item) => {
+                    const conf = typeof item.confidence === "number" ? item.confidence.toFixed(2) : "-";
+                    return (
+                      "<span class='pill " + escapeHtml(item.status || "present") + "'>" +
+                      escapeHtml(item.concept) +
+                      " (" + conf + ")" +
+                      "</span>"
+                    );
+                  })
+                  .join("")
+              : "<span style='color:#64748b;'>无</span>";
+          const semanticEvidenceHtml =
+            semanticEvidence.length > 0
+              ? semanticEvidence
+                  .map((item) => {
+                    const conf = typeof item.confidence === "number" ? item.confidence.toFixed(2) : "-";
+                    return (
+                      "<span class='pill " + escapeHtml(item.status || "uncertain") + "'>" +
+                      escapeHtml(item.concept) +
+                      " (" + conf + ")" +
+                      "</span>"
+                    );
+                  })
+                  .join("")
+              : "<span style='color:#64748b;'>无</span>";
+          const relationEvidenceHtml =
+            relationEvidence.length > 0
+              ? relationEvidence
+                  .map((item) => {
+                    const conf = typeof item.confidence === "number" ? item.confidence.toFixed(2) : "-";
+                    const basis = item.relation_basis || "-";
+                    return (
+                      "<div style='margin-top:4px;'>" +
+                      escapeHtml(item.source_concept) +
+                      " -[" + escapeHtml(item.relation) + ":" + conf + "]-> " +
+                      escapeHtml(item.target_concept) +
+                      " <span style='color:#94a3b8;'>(" + escapeHtml(basis) + ")</span>" +
+                      "</div>"
+                    );
+                  })
+                  .join("")
+              : "<span style='color:#64748b;'>无</span>";
+          const negativeEvidenceHtml =
+            negativeEvidence.length > 0
+              ? negativeEvidence
+                  .map((item) => {
+                    if (item.type === "relation") {
+                      return (
+                        "<div style='margin-top:4px;color:#fbbf24;'>" +
+                        escapeHtml(item.source_concept) +
+                        " -[" + escapeHtml(item.relation) + "]-> " +
+                        escapeHtml(item.target_concept) +
+                        "</div>"
+                      );
+                    }
+                    return (
+                      "<div style='margin-top:4px;color:#fbbf24;'>" +
+                      escapeHtml(item.concept) +
+                      " (" +
+                      (typeof item.confidence === "number" ? item.confidence.toFixed(2) : "-") +
+                      ")</div>"
+                    );
+                  })
+                  .join("")
+              : "<span style='color:#64748b;'>无</span>";
+          const breakdownLines = [
+            "向量 " + (typeof scoreBreakdown.vector_score === "number" ? scoreBreakdown.vector_score.toFixed(3) : "-"),
+            "语义 " + (typeof scoreBreakdown.semantic_evidence_score === "number" ? scoreBreakdown.semantic_evidence_score.toFixed(3) : "-"),
+            "关系 " + (typeof scoreBreakdown.relation_evidence_score === "number" ? scoreBreakdown.relation_evidence_score.toFixed(3) : "-"),
+            "质量 " + (typeof scoreBreakdown.quality_score === "number" ? scoreBreakdown.quality_score.toFixed(3) : "-"),
+            "惩罚 " + (typeof scoreBreakdown.negative_penalty === "number" ? scoreBreakdown.negative_penalty.toFixed(3) : "-"),
+          ];
           meta.innerHTML =
             "<div><strong>" + (row.patch_id || "-") + "</strong></div>" +
             "<div>得分: " + score + "</div>" +
             "<div style='margin-top:4px;word-break:break-all;'>" + (row.image_uri || "-") + "</div>" +
+            "<div style='margin-top:8px;'><strong>命中概念</strong><br/>" + matchedConceptHtml + "</div>" +
+            "<div style='margin-top:8px;'><strong>语义证据</strong><br/>" + semanticEvidenceHtml + "</div>" +
+            "<div style='margin-top:8px;'><strong>弱关系证据</strong><br/>" + relationEvidenceHtml + "</div>" +
+            "<div style='margin-top:8px;'><strong>负向证据</strong><br/>" + negativeEvidenceHtml + "</div>" +
+            "<div style='margin-top:8px;'><strong>分数拆解</strong><br/>" + breakdownLines.join(" | ") + "</div>" +
             "<div style='margin-top:6px;'>" +
             (row.cube_meta_url ? "<a href='" + row.cube_meta_url + "' target='_blank' style='color:#7dd3fc;'>cube 元数据</a>" : "") +
             (row.cube_array_url ? " | <a href='" + row.cube_array_url + "' target='_blank' style='color:#7dd3fc;'>cube 数组</a>" : "") +
@@ -368,11 +484,11 @@
 
       document.getElementById("submit-delete").addEventListener("click", async () => {
         const patchId = document.getElementById("delete-patch-id").value.trim();
-        const deleteOrphanAtoms = document.getElementById("delete-orphan").checked;
+        const deleteOrphanConcepts = document.getElementById("delete-orphan").checked;
         const res = await fetch("/v1/delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ patch_id: patchId, delete_orphan_atoms: deleteOrphanAtoms }),
+          body: JSON.stringify({ patch_id: patchId, delete_orphan_concepts: deleteOrphanConcepts }),
         });
         const data = await res.json();
         if (!res.ok) {

@@ -22,7 +22,7 @@ class QueryCreateRequest(BaseModel):
 
 class DeleteCreateRequest(BaseModel):
     patch_id: str = Field(..., min_length=1)
-    delete_orphan_atoms: bool = Field(default=True)
+    delete_orphan_concepts: bool = Field(default=True)
     max_attempts: int | None = Field(default=None, ge=1, le=10)
 
 

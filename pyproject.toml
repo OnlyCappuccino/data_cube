@@ -16,6 +16,7 @@ dependencies = [
   "zarr>=2.18.0",
   "pyproj>=3.7.0",
   "rasterio>=1.3.11",
+  "pyyaml>=6.0.2",
 ]
 
 [project.optional-dependencies]

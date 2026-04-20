@@ -10,12 +10,11 @@ from app.services.model_gateway_real import GatewayRuntimeSettings, RealModelGat
 from app.services.stub_models import (
     clip_embed_image,
     clip_embed_text,
-    extract_atom_relations_heuristic,
     decompose_task_heuristic,
-    extract_atomic_semantics_heuristic,
+    extract_semantic_evidence_heuristic,
 )
 
-app = FastAPI(title="Model Gateway", version="0.1.0")
+app = FastAPI(title="Model Gateway", version="0.2.0")
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -23,9 +22,10 @@ class DecomposeRequest(BaseModel):
     text: str = Field(..., min_length=1)
 
 
-class ExtractRequest(BaseModel):
+class EvidenceExtractRequest(BaseModel):
     image_uri: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    candidate_concepts: list[str] = Field(default_factory=list)
 
 
 class EmbedTextRequest(BaseModel):
@@ -34,12 +34,6 @@ class EmbedTextRequest(BaseModel):
 
 class EmbedImageRequest(BaseModel):
     image_uri: str
-
-
-class ExtractRelationsRequest(BaseModel):
-    image_uri: str
-    metadata: dict[str, Any] = Field(default_factory=dict)
-    atoms: list[str] = Field(default_factory=list)
 
 
 gateway_settings = GatewayRuntimeSettings()
@@ -57,7 +51,6 @@ def startup_prewarm() -> None:
     try:
         real_backend.prewarm_clip()
     except Exception as exc:
-        # Keep the service online and expose failure via /healthz for diagnosis.
         real_backend.set_clip_prewarm_error(str(exc))
         logger.exception("CLIP prewarm failed; service will continue without ready CLIP runtime")
 
@@ -87,71 +80,88 @@ def decompose_task(req: DecomposeRequest) -> dict[str, Any]:
             raise HTTPException(status_code=502, detail=f"MM-Text backend failed: {exc}") from exc
     spec = decompose_task_heuristic(req.text)
     return {
-        "required_atoms": spec.required_atoms,
-        "excluded_atoms": spec.excluded_atoms,
+        "required_concepts": spec.required_concepts,
+        "excluded_concepts": spec.excluded_concepts,
         "required_relations": [
             {
-                "source_atom": rel.source_atom,
+                "source_concept": rel.source_concept,
                 "relation": rel.relation,
-                "target_atom": rel.target_atom,
+                "target_concept": rel.target_concept,
                 "confidence": rel.confidence,
                 "provenance": rel.provenance,
+                "status": rel.status,
             }
             for rel in spec.required_relations
         ],
         "excluded_relations": [
             {
-                "source_atom": rel.source_atom,
+                "source_concept": rel.source_concept,
                 "relation": rel.relation,
-                "target_atom": rel.target_atom,
+                "target_concept": rel.target_concept,
                 "confidence": rel.confidence,
                 "provenance": rel.provenance,
+                "status": rel.status,
             }
             for rel in spec.excluded_relations
         ],
+        "unresolved_terms": spec.unresolved_terms,
         "reasoning": spec.reasoning,
     }
 
 
-@app.post("/internal/extract_atomic_semantics")
-def extract_atomic_semantics(req: ExtractRequest) -> dict[str, Any]:
+@app.post("/internal/extract_semantic_evidence")
+def extract_semantic_evidence(req: EvidenceExtractRequest) -> dict[str, Any]:
     if gateway_settings.model_gateway_backend.lower() == "real_local":
         try:
-            return real_backend.extract_atomic_semantics(req.image_uri, req.metadata)
+            return real_backend.extract_semantic_evidence(req.image_uri, req.metadata, req.candidate_concepts)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"MM-Vision backend failed: {exc}") from exc
-    atoms = extract_atomic_semantics_heuristic(req.image_uri, req.metadata)
+    evidence, relations, unresolved = extract_semantic_evidence_heuristic(
+        image_uri=req.image_uri,
+        metadata=req.metadata,
+        candidate_concepts=req.candidate_concepts,
+    )
     return {
-        "atoms": atoms,
-        "reasoning": {
-            "checkpoint": "mm-vision-checkpoint-b",
-            "strategy": "heuristic-atom-extraction",
-        },
-    }
-
-
-@app.post("/internal/extract_atom_relations")
-def extract_atom_relations(req: ExtractRelationsRequest) -> dict[str, Any]:
-    if gateway_settings.model_gateway_backend.lower() == "real_local":
-        try:
-            return real_backend.extract_atom_relations(req.image_uri, req.metadata, req.atoms)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"MM-Vision relation backend failed: {exc}") from exc
-    relations = extract_atom_relations_heuristic(req.image_uri, req.metadata, req.atoms)
-    return {
-        "relations": [
+        "semantic_evidence": [
             {
-                "source_atom": rel.source_atom,
+                "evidence_id": ev.evidence_id,
+                "concept": ev.concept,
+                "status": ev.status,
+                "confidence": ev.confidence,
+                "raw_label": ev.raw_label,
+                "evidence_text": ev.evidence_text,
+                "location_region": ev.location_region,
+                "evidence_scope": ev.evidence_scope,
+                "geometry_level": ev.geometry_level,
+                "spatial_verified": ev.spatial_verified,
+                "patch_bbox": ev.patch_bbox,
+                "model_version": ev.model_version,
+                "source": ev.source,
+                "clip_score": ev.clip_score,
+                "mllm_score": ev.mllm_score,
+                "fused_confidence": ev.fused_confidence,
+            }
+            for ev in evidence
+        ],
+        "relation_evidence": [
+            {
+                "source_concept": rel.source_concept,
                 "relation": rel.relation,
-                "target_atom": rel.target_atom,
+                "target_concept": rel.target_concept,
                 "confidence": rel.confidence,
                 "provenance": rel.provenance,
+                "status": rel.status,
+                "evidence_level": rel.evidence_level,
+                "spatial_verified": rel.spatial_verified,
+                "relation_basis": rel.relation_basis,
+                "geometry_level": rel.geometry_level,
             }
             for rel in relations
         ],
+        "unresolved_terms": unresolved,
         "reasoning": {
             "checkpoint": "mm-vision-checkpoint-b",
-            "strategy": "heuristic-relation-extraction",
+            "strategy": "heuristic-evidence-extraction",
         },
     }
 

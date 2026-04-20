@@ -27,8 +27,17 @@ class Settings(BaseSettings):
 
     query_default_top_k: int = 10
     query_prefetch_limit: int = 200
-    atom_alignment_top_k: int = 3
-    atom_alignment_score_threshold: float = 0.2
+    concept_alignment_top_k: int = 3
+    concept_alignment_score_threshold: float = 0.2
+    ontology_path: str = "./config/ontology.yaml"
+    evidence_candidate_top_m: int = 24
+    evidence_present_threshold: float = 0.75
+    evidence_absent_threshold: float = 0.25
+    relation_accept_threshold: float = 0.65
+    relation_uncertain_threshold: float = 0.45
+    relation_strong_threshold: float = 0.8
+    query_strong_exclude_threshold: float = 0.85
+    query_negative_penalty_threshold: float = 0.55
     data_root: str = "./data"
     cube_store_path: str = "./runtime/cube.zarr"
     cube_crs: str = "EPSG:4326"

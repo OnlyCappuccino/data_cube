@@ -8,7 +8,9 @@ from app.services.delete_service import DeleteService
 from app.services.ingest_service import IngestService
 from app.services.ingest_pipeline import IngestPipelineOptions, IngestPipelineProcessor
 from app.services.model_gateway_client import HttpModelGatewayClient, LocalModelGatewayClient
+from app.services.ontology import load_ontology
 from app.services.query_service import QueryService
+from app.services.semantic_evidence_builder import SemanticEvidenceBuilder
 from app.services.stac_index import StacCatalogIndex
 from app.services.worker_runner import WorkerRunner
 
@@ -47,10 +49,23 @@ def main() -> None:
         )
     )
     stac_index = StacCatalogIndex(settings.stac_catalog_path)
+    ontology = load_ontology(settings.ontology_path)
+    evidence_builder = SemanticEvidenceBuilder(
+        ontology=ontology,
+        model_gateway=model_gateway,
+        candidate_top_m=settings.evidence_candidate_top_m,
+        present_threshold=settings.evidence_present_threshold,
+        absent_threshold=settings.evidence_absent_threshold,
+        relation_accept_threshold=settings.relation_accept_threshold,
+        relation_uncertain_threshold=settings.relation_uncertain_threshold,
+        relation_strong_threshold=settings.relation_strong_threshold,
+    )
 
     ingest_service = IngestService(
         graph_repository=graph_repository,
         model_gateway=model_gateway,
+        ontology=ontology,
+        evidence_builder=evidence_builder,
         task_store=task_store,
         cube_store=cube_store,
         preprocessor=ingest_pipeline,
@@ -59,9 +74,16 @@ def main() -> None:
     query_service = QueryService(
         graph_repository=graph_repository,
         model_gateway=model_gateway,
+        ontology=ontology,
         prefetch_limit=settings.query_prefetch_limit,
-        atom_similarity_top_k=settings.atom_alignment_top_k,
-        atom_similarity_threshold=settings.atom_alignment_score_threshold,
+        concept_similarity_top_k=settings.concept_alignment_top_k,
+        concept_similarity_threshold=settings.concept_alignment_score_threshold,
+        present_threshold=settings.evidence_present_threshold,
+        relation_accept_threshold=settings.relation_accept_threshold,
+        relation_uncertain_threshold=settings.relation_uncertain_threshold,
+        relation_strong_threshold=settings.relation_strong_threshold,
+        strong_exclude_threshold=settings.query_strong_exclude_threshold,
+        negative_penalty_threshold=settings.query_negative_penalty_threshold,
     )
     delete_service = DeleteService(
         graph_repository=graph_repository,

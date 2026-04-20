@@ -66,6 +66,6 @@ class WorkerRunner:
                 raise ValueError("Delete service is not configured in worker.")
             return self.delete_service.delete_patch(
                 patch_id=str(payload["patch_id"]),
-                delete_orphan_atoms=bool(payload.get("delete_orphan_atoms", True)),
+                delete_orphan_concepts=bool(payload.get("delete_orphan_concepts", True)),
             )
         raise ValueError(f"Unknown task type: {task_type}")

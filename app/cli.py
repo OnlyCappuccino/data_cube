@@ -12,6 +12,29 @@ def _client(base_url: str) -> httpx.Client:
     return httpx.Client(base_url=base_url.rstrip("/"), timeout=30.0)
 
 
+def _print_query_summary(payload: dict) -> None:
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return
+    rows = result.get("results")
+    if not isinstance(rows, list) or not rows:
+        typer.echo("结果摘要: 无命中 patch")
+        return
+    typer.echo(f"结果摘要: 命中 {len(rows)} 个 patch")
+    for row in rows[:5]:
+        patch_id = row.get("patch_id", "-")
+        score = row.get("score")
+        score_text = f"{score:.4f}" if isinstance(score, (int, float)) else "-"
+        concepts: list[str] = []
+        for group in row.get("matched_concepts", []) if isinstance(row.get("matched_concepts"), list) else []:
+            for item in group.get("matched_concepts", []) if isinstance(group, dict) else []:
+                concept = item.get("concept")
+                if isinstance(concept, str):
+                    concepts.append(concept)
+        relation_count = len(row.get("relation_evidence", [])) if isinstance(row.get("relation_evidence"), list) else 0
+        typer.echo(f"- {patch_id} | score={score_text} | concepts={','.join(sorted(set(concepts))) or '-'} | relations={relation_count}")
+
+
 @app.command("ingest")
 def ingest(
     manifest: str = typer.Option(..., help="Manifest JSON path."),
@@ -54,7 +77,9 @@ def query_status(
     with _client(api_url) as client:
         resp = client.get(f"/v1/query/{request_id}")
         resp.raise_for_status()
-    typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
+    payload = resp.json()
+    _print_query_summary(payload)
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 @app.command("cube-window")

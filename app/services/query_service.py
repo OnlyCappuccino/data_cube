@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from app.domain import AtomRelation
+from app.domain import RelationEvidence, SemanticEvidence
 from app.graph.base import GraphRepository
 from app.services.model_gateway_client import ModelGateway
+from app.services.ontology import Ontology
 from app.services.vector_math import cosine_similarity
 
 
@@ -14,50 +15,71 @@ class QueryService:
         self,
         graph_repository: GraphRepository,
         model_gateway: ModelGateway,
+        ontology: Ontology,
         prefetch_limit: int = 200,
-        atom_similarity_top_k: int = 3,
-        atom_similarity_threshold: float = 0.2,
+        concept_similarity_top_k: int = 3,
+        concept_similarity_threshold: float = 0.2,
+        present_threshold: float = 0.75,
+        relation_accept_threshold: float = 0.65,
+        relation_uncertain_threshold: float = 0.45,
+        relation_strong_threshold: float = 0.8,
+        strong_exclude_threshold: float = 0.85,
+        negative_penalty_threshold: float = 0.55,
     ) -> None:
         self.graph_repository = graph_repository
         self.model_gateway = model_gateway
+        self.ontology = ontology
         self.prefetch_limit = prefetch_limit
-        self.atom_similarity_top_k = atom_similarity_top_k
-        self.atom_similarity_threshold = atom_similarity_threshold
+        self.concept_similarity_top_k = concept_similarity_top_k
+        self.concept_similarity_threshold = concept_similarity_threshold
+        self.present_threshold = present_threshold
+        self.relation_accept_threshold = relation_accept_threshold
+        self.relation_uncertain_threshold = relation_uncertain_threshold
+        self.relation_strong_threshold = relation_strong_threshold
+        self.strong_exclude_threshold = strong_exclude_threshold
+        self.negative_penalty_threshold = negative_penalty_threshold
+
+    @staticmethod
+    def _quality_score(metadata: dict[str, Any]) -> float:
+        cloud_ratio = metadata.get("cloud_ratio")
+        invalid_ratio = metadata.get("invalid_ratio")
+        geo_valid = metadata.get("geo_validity")
+        reproject_ok = metadata.get("reproject_success_rate")
+        cloud_component = 1.0 - float(cloud_ratio) if isinstance(cloud_ratio, (int, float)) else 0.5
+        invalid_component = 1.0 - float(invalid_ratio) if isinstance(invalid_ratio, (int, float)) else 0.5
+        geo_component = float(geo_valid) if isinstance(geo_valid, (int, float)) else 0.5
+        reproject_component = float(reproject_ok) if isinstance(reproject_ok, (int, float)) else 0.5
+        score = 0.25 * cloud_component + 0.25 * invalid_component + 0.25 * geo_component + 0.25 * reproject_component
+        return max(0.0, min(1.0, score))
 
     def _align_term(
         self,
         term: str,
-        known_atoms: set[str],
+        known_concepts: set[str],
     ) -> tuple[dict[str, Any], bool]:
+        resolved = self.ontology.resolve(term)
+        if hasattr(resolved, "name"):
+            concept_name = resolved.name
+            if concept_name in known_concepts:
+                return (
+                    {
+                        "query_term": term,
+                        "matches": [{"concept_name": concept_name, "score": 1.0}],
+                    },
+                    False,
+                )
         term_embedding = self.model_gateway.embed_text(term)
-        matches = self.graph_repository.search_similar_atoms(
+        matches = self.graph_repository.search_similar_concepts(
             query_embedding=term_embedding,
-            limit=self.atom_similarity_top_k,
-            min_score=self.atom_similarity_threshold,
+            limit=self.concept_similarity_top_k,
+            min_score=self.concept_similarity_threshold,
         )
-        if not matches and term in known_atoms:
-            return (
-                {
-                    "query_atom": term,
-                    "matches": [{"atom_name": term, "score": 1.0}],
-                },
-                False,
-            )
         if not matches:
-            return (
-                {
-                    "query_atom": term,
-                    "matches": [],
-                },
-                True,
-            )
+            return {"query_term": term, "matches": []}, True
         return (
             {
-                "query_atom": term,
-                "matches": [
-                    {"atom_name": match.atom_name, "score": match.score}
-                    for match in matches
-                ],
+                "query_term": term,
+                "matches": [{"concept_name": match.concept_name, "score": match.score} for match in matches],
             },
             False,
         )
@@ -65,13 +87,12 @@ class QueryService:
     def _align_terms(
         self,
         terms: list[str],
-        known_atoms: set[str],
+        known_concepts: set[str],
     ) -> tuple[list[dict[str, Any]], list[str]]:
         aligned: list[dict[str, Any]] = []
         unmatched: list[str] = []
-
         for term in terms:
-            alignment, is_unmatched = self._align_term(term, known_atoms)
+            alignment, is_unmatched = self._align_term(term, known_concepts)
             aligned.append(alignment)
             if is_unmatched:
                 unmatched.append(term)
@@ -79,78 +100,279 @@ class QueryService:
 
     def _align_relation_constraints(
         self,
-        relations: list[AtomRelation],
-        known_atoms: set[str],
+        relations: list[RelationEvidence],
+        known_concepts: set[str],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, list[str]]]]:
         aligned: list[dict[str, Any]] = []
         unmatched: list[dict[str, Any]] = []
         groups: list[dict[str, list[str]]] = []
-
         for relation in relations:
-            source_alignment, source_unmatched = self._align_term(relation.source_atom, known_atoms)
-            target_alignment, target_unmatched = self._align_term(relation.target_atom, known_atoms)
-            source_atoms = [item["atom_name"] for item in source_alignment["matches"]]
-            target_atoms = [item["atom_name"] for item in target_alignment["matches"]]
+            src_alignment, src_unmatched = self._align_term(relation.source_concept, known_concepts)
+            tgt_alignment, tgt_unmatched = self._align_term(relation.target_concept, known_concepts)
+            source_concepts = [item["concept_name"] for item in src_alignment["matches"]]
+            target_concepts = [item["concept_name"] for item in tgt_alignment["matches"]]
+            allowed_pairs = [
+                (src, tgt)
+                for src in source_concepts
+                for tgt in target_concepts
+                if self.ontology.relation_allowed(src, relation.relation, tgt)
+            ]
+            source_concepts = sorted({src for src, _ in allowed_pairs})
+            target_concepts = sorted({tgt for _, tgt in allowed_pairs})
             group = {
-                "source_atoms": source_atoms,
-                "target_atoms": target_atoms,
+                "source_concepts": source_concepts,
+                "target_concepts": target_concepts,
                 "relations": [relation.relation],
             }
             relation_payload = {
-                "source_atom": relation.source_atom,
+                "source_concept": relation.source_concept,
                 "relation": relation.relation,
-                "target_atom": relation.target_atom,
+                "target_concept": relation.target_concept,
                 "confidence": relation.confidence,
                 "provenance": relation.provenance,
+                "status": relation.status,
             }
             aligned.append(
                 {
                     "query_relation": relation_payload,
-                    "source_alignment": source_alignment,
-                    "target_alignment": target_alignment,
+                    "source_alignment": src_alignment,
+                    "target_alignment": tgt_alignment,
                     "group": group,
                 }
             )
-            if source_unmatched or target_unmatched or not source_atoms or not target_atoms:
+            if src_unmatched or tgt_unmatched or not source_concepts or not target_concepts:
                 unmatched.append(
                     {
                         "query_relation": relation_payload,
-                        "source_unmatched": source_unmatched or not source_atoms,
-                        "target_unmatched": target_unmatched or not target_atoms,
+                        "source_unmatched": src_unmatched or not source_concepts,
+                        "target_unmatched": tgt_unmatched or not target_concepts,
                     }
                 )
                 continue
             groups.append(group)
-
         return aligned, unmatched, groups
 
     @staticmethod
-    def _relation_matches_group(
-        relation: AtomRelation,
-        group: dict[str, list[str]],
-    ) -> bool:
+    def _collect_best_evidence_by_concept(semantic_evidence: list[SemanticEvidence]) -> dict[str, SemanticEvidence]:
+        concept_map: dict[str, SemanticEvidence] = {}
+        for ev in semantic_evidence:
+            confidence = ev.fused_confidence if ev.fused_confidence is not None else ev.confidence
+            current = concept_map.get(ev.concept)
+            if current is None:
+                concept_map[ev.concept] = ev
+                continue
+            current_conf = current.fused_confidence if current.fused_confidence is not None else current.confidence
+            if confidence > current_conf:
+                concept_map[ev.concept] = ev
+        return concept_map
+
+    @staticmethod
+    def _collect_present_evidence_by_concept(
+        semantic_evidence: list[SemanticEvidence],
+        present_threshold: float,
+    ) -> dict[str, SemanticEvidence]:
+        concept_map: dict[str, SemanticEvidence] = {}
+        for ev in semantic_evidence:
+            if (ev.status or "").strip().lower() != "present":
+                continue
+            confidence = ev.fused_confidence if ev.fused_confidence is not None else ev.confidence
+            if confidence < present_threshold:
+                continue
+            current = concept_map.get(ev.concept)
+            if current is None:
+                concept_map[ev.concept] = ev
+                continue
+            current_conf = current.fused_confidence if current.fused_confidence is not None else current.confidence
+            if confidence > current_conf:
+                concept_map[ev.concept] = ev
+        return concept_map
+
+    def _semantic_score(
+        self,
+        required_alignments: list[dict[str, Any]],
+        evidence_map: dict[str, SemanticEvidence],
+    ) -> tuple[float, list[dict[str, Any]]]:
+        matched: list[dict[str, Any]] = []
+        scores: list[float] = []
+        for alignment in required_alignments:
+            matched_concepts: list[dict[str, Any]] = []
+            for item in alignment["matches"]:
+                concept_name = item["concept_name"]
+                evidence = evidence_map.get(concept_name)
+                if evidence is None:
+                    continue
+                confidence = evidence.fused_confidence if evidence.fused_confidence is not None else evidence.confidence
+                matched_concepts.append(
+                    {
+                        "concept": concept_name,
+                        "confidence": confidence,
+                        "status": evidence.status,
+                    }
+                )
+                scores.append(confidence)
+            if matched_concepts:
+                matched.append(
+                    {
+                        "query_term": alignment["query_term"],
+                        "matched_concepts": matched_concepts,
+                    }
+                )
+        if not scores:
+            return 0.0, matched
+        return float(sum(scores) / len(scores)), matched
+
+    @staticmethod
+    def _relation_match(rel: RelationEvidence, group: dict[str, list[str]], relation_threshold: float) -> bool:
+        confidence = rel.confidence if rel.confidence is not None else 0.0
         return (
-            relation.source_atom in group.get("source_atoms", [])
-            and relation.target_atom in group.get("target_atoms", [])
-            and relation.relation in group.get("relations", [])
+            rel.status != "absent"
+            and confidence >= relation_threshold
+            and rel.source_concept in group.get("source_concepts", [])
+            and rel.target_concept in group.get("target_concepts", [])
+            and rel.relation in group.get("relations", [])
         )
 
-    def _collect_relation_matches(
+    @staticmethod
+    def _relation_in_group(rel: RelationEvidence, group: dict[str, list[str]]) -> bool:
+        return (
+            rel.source_concept in group.get("source_concepts", [])
+            and rel.target_concept in group.get("target_concepts", [])
+            and rel.relation in group.get("relations", [])
+        )
+
+    def _relation_score(
         self,
-        candidate_relations: list[AtomRelation],
-        group: dict[str, list[str]],
-    ) -> list[dict[str, Any]]:
-        return [
-            {
-                "source_atom": relation.source_atom,
-                "relation": relation.relation,
-                "target_atom": relation.target_atom,
-                "confidence": relation.confidence,
-                "provenance": relation.provenance,
-            }
-            for relation in candidate_relations
-            if self._relation_matches_group(relation, group)
-        ]
+        aligned_required_relations: list[dict[str, Any]],
+        relations: list[RelationEvidence],
+    ) -> tuple[float, list[dict[str, Any]]]:
+        matched_payload: list[dict[str, Any]] = []
+        scores: list[float] = []
+        for item in aligned_required_relations:
+            group = item["group"]
+            matched_relations: list[dict[str, Any]] = []
+            uncertain_relations: list[dict[str, Any]] = []
+            for rel in relations:
+                if rel.status == "absent":
+                    continue
+                conf = rel.confidence if rel.confidence is not None else 0.0
+                if not self._relation_in_group(rel, group):
+                    continue
+                relation_payload = {
+                    "source_concept": rel.source_concept,
+                    "relation": rel.relation,
+                    "target_concept": rel.target_concept,
+                    "confidence": conf,
+                    "status": rel.status,
+                    "provenance": rel.provenance,
+                    "relation_basis": rel.relation_basis,
+                    "evidence_level": rel.evidence_level,
+                    "spatial_verified": rel.spatial_verified,
+                    "strength": (
+                        "strong"
+                        if conf >= self.relation_strong_threshold
+                        else ("weak" if conf >= self.relation_accept_threshold else "uncertain")
+                    ),
+                }
+                if conf >= self.relation_accept_threshold:
+                    matched_relations.append(relation_payload)
+                    scores.append(conf)
+                elif conf >= self.relation_uncertain_threshold:
+                    uncertain_relations.append(relation_payload)
+            if matched_relations or uncertain_relations:
+                matched_payload.append(
+                    {
+                        "query_relation": item["query_relation"],
+                        "matched_relations": matched_relations,
+                        "uncertain_relations": uncertain_relations,
+                    }
+                )
+        if not scores:
+            return 0.0, matched_payload
+        return float(sum(scores) / len(scores)), matched_payload
+
+    def _compute_negative_penalty(
+        self,
+        aligned_excluded: list[dict[str, Any]],
+        aligned_excluded_relations: list[dict[str, Any]],
+        evidence_map: dict[str, SemanticEvidence],
+        relation_evidence: list[RelationEvidence],
+    ) -> tuple[bool, float, list[dict[str, Any]]]:
+        strong_exclude = False
+        penalty = 0.0
+        negative_evidence: list[dict[str, Any]] = []
+
+        for alignment in aligned_excluded:
+            for item in alignment["matches"]:
+                concept_name = item["concept_name"]
+                evidence = evidence_map.get(concept_name)
+                if evidence is None:
+                    continue
+                conf = evidence.fused_confidence if evidence.fused_confidence is not None else evidence.confidence
+                status = (evidence.status or "").strip().lower()
+                if status == "present":
+                    if conf >= self.strong_exclude_threshold:
+                        strong_exclude = True
+                    elif conf >= self.negative_penalty_threshold:
+                        penalty += min(0.25, conf * 0.2)
+                elif status == "uncertain":
+                    if conf >= self.negative_penalty_threshold:
+                        penalty += min(0.10, conf * 0.08)
+                else:
+                    continue
+                negative_evidence.append(
+                    {
+                        "type": "concept",
+                        "query_term": alignment["query_term"],
+                        "concept": concept_name,
+                        "confidence": conf,
+                        "status": status or evidence.status,
+                    }
+                )
+
+        for alignment in aligned_excluded_relations:
+            group = alignment["group"]
+            for rel in relation_evidence:
+                if not self._relation_match(rel, group, self.negative_penalty_threshold):
+                    continue
+                conf = rel.confidence if rel.confidence is not None else 0.0
+                rel_status = (rel.status or "").strip().lower()
+                if rel_status == "present":
+                    if conf >= self.strong_exclude_threshold:
+                        strong_exclude = True
+                    elif conf >= self.negative_penalty_threshold:
+                        penalty += min(0.2, conf * 0.15)
+                elif rel_status == "uncertain":
+                    if conf >= self.negative_penalty_threshold:
+                        penalty += min(0.08, conf * 0.06)
+                else:
+                    continue
+                negative_evidence.append(
+                    {
+                        "type": "relation",
+                        "query_relation": alignment["query_relation"],
+                        "source_concept": rel.source_concept,
+                        "relation": rel.relation,
+                        "target_concept": rel.target_concept,
+                        "confidence": conf,
+                        "status": rel.status,
+                    }
+                )
+        return strong_exclude, penalty, negative_evidence
+
+    @staticmethod
+    def _merge_candidate_lists(*candidate_lists: list[Any]) -> list[Any]:
+        merged: dict[str, Any] = {}
+        for rows in candidate_lists:
+            for row in rows:
+                existing = merged.get(row.patch_id)
+                if existing is None:
+                    merged[row.patch_id] = row
+                    continue
+                existing_score = existing.vector_score if existing.vector_score is not None else -1.0
+                incoming_score = row.vector_score if row.vector_score is not None else -1.0
+                if incoming_score > existing_score:
+                    merged[row.patch_id] = row
+        return list(merged.values())
 
     def process_query(
         self,
@@ -159,119 +381,158 @@ class QueryService:
         filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = self.model_gateway.decompose_task(query_text)
-        known_atoms = self.graph_repository.get_known_atoms()
+        known_concepts = set(self.ontology.list_concept_names()) | self.graph_repository.get_known_concepts()
 
-        aligned_required, unmatched_required = self._align_terms(spec.required_atoms, known_atoms)
-        aligned_excluded, unmatched_excluded = self._align_terms(spec.excluded_atoms, known_atoms)
-        (
-            aligned_required_relations,
-            unmatched_required_relations,
-            required_relation_groups,
-        ) = self._align_relation_constraints(spec.required_relations, known_atoms)
-        (
-            aligned_excluded_relations,
-            unmatched_excluded_relations,
-            excluded_relation_groups,
-        ) = self._align_relation_constraints(spec.excluded_relations, known_atoms)
+        aligned_required, unmatched_required = self._align_terms(spec.required_concepts, known_concepts)
+        aligned_excluded, unmatched_excluded = self._align_terms(spec.excluded_concepts, known_concepts)
+        aligned_required_relations, unmatched_required_relations, required_relation_groups = (
+            self._align_relation_constraints(spec.required_relations, known_concepts)
+        )
+        aligned_excluded_relations, unmatched_excluded_relations, _ = self._align_relation_constraints(
+            spec.excluded_relations,
+            known_concepts,
+        )
 
         query_embedding = self.model_gateway.embed_text(query_text)
-        candidate_limit = max(top_k * 5, top_k)
-        required_atom_groups = [
-            [match["atom_name"] for match in alignment["matches"]]
+        required_concept_groups = [
+            [match["concept_name"] for match in alignment["matches"]]
             for alignment in aligned_required
             if alignment["matches"]
         ]
-        excluded_atom_groups = [
-            [match["atom_name"] for match in alignment["matches"]]
-            for alignment in aligned_excluded
-            if alignment["matches"]
-        ]
-        candidates = self.graph_repository.query_candidates(
-            required_atom_groups=required_atom_groups,
-            excluded_atom_groups=excluded_atom_groups,
-            required_relation_groups=required_relation_groups,
-            excluded_relation_groups=excluded_relation_groups,
+        candidate_limit = max(top_k * 5, top_k)
+        vector_candidates = self.graph_repository.query_candidates(
+            required_concept_groups=[],
+            required_relation_groups=[],
             query_embedding=query_embedding,
             prefetch_limit=self.prefetch_limit,
             limit=candidate_limit,
             filters=filters,
+            present_threshold=self.present_threshold,
+            relation_threshold=self.relation_accept_threshold,
         )
+        graph_candidates: list[Any] = []
+        if required_concept_groups:
+            graph_candidates = self.graph_repository.query_graph_candidates(
+                required_concept_groups=required_concept_groups,
+                required_relation_groups=[],
+                limit=candidate_limit,
+                filters=filters,
+                present_threshold=self.present_threshold,
+                relation_threshold=self.relation_accept_threshold,
+            )
+        candidates = self._merge_candidate_lists(vector_candidates, graph_candidates)
 
         reranked: list[dict[str, Any]] = []
         for candidate in candidates:
-            candidate_atom_set = set(candidate.atoms)
-            candidate_relations = list(candidate.atom_relations)
-            clip_score = cosine_similarity(query_embedding, candidate.embedding)
-            vector_score = candidate.vector_score if candidate.vector_score is not None else clip_score
-            final_score = (0.7 * clip_score) + (0.3 * vector_score)
+            evidence_map_all = self._collect_best_evidence_by_concept(candidate.semantic_evidence)
+            present_evidence_map = self._collect_present_evidence_by_concept(
+                candidate.semantic_evidence,
+                present_threshold=self.present_threshold,
+            )
+            semantic_score, matched_concepts = self._semantic_score(aligned_required, present_evidence_map)
+            relation_score, matched_relations = self._relation_score(
+                aligned_required_relations,
+                candidate.relation_evidence,
+            )
+            if required_concept_groups and len(matched_concepts) < len(required_concept_groups):
+                continue
+            vector_score = (
+                candidate.vector_score
+                if candidate.vector_score is not None
+                else cosine_similarity(query_embedding, candidate.embedding)
+            )
+            quality_score = self._quality_score(candidate.metadata)
+            strong_exclude, negative_penalty, negative_evidence = self._compute_negative_penalty(
+                aligned_excluded=aligned_excluded,
+                aligned_excluded_relations=aligned_excluded_relations,
+                evidence_map=evidence_map_all,
+                relation_evidence=candidate.relation_evidence,
+            )
+            if strong_exclude:
+                continue
+            final_score = (
+                0.40 * vector_score
+                + 0.25 * semantic_score
+                + 0.20 * relation_score
+                + 0.15 * quality_score
+                - negative_penalty
+            )
             reranked.append(
                 {
                     "patch_id": candidate.patch_id,
                     "image_uri": candidate.image_uri,
                     "tensor_uri": candidate.tensor_uri,
                     "metadata": candidate.metadata,
-                    "atoms": candidate.atoms,
                     "score": final_score,
-                    "clip_score": clip_score,
-                    "vector_score": vector_score,
+                    "matched_concepts": matched_concepts,
+                    "semantic_evidence": [
+                        {
+                            "evidence_id": ev.evidence_id,
+                            "concept": ev.concept,
+                            "status": ev.status,
+                            "confidence": ev.fused_confidence if ev.fused_confidence is not None else ev.confidence,
+                            "clip_score": ev.clip_score,
+                            "mllm_score": ev.mllm_score,
+                            "source": ev.source,
+                            "evidence_scope": ev.evidence_scope,
+                            "geometry_level": ev.geometry_level,
+                            "spatial_verified": ev.spatial_verified,
+                            "patch_bbox": ev.patch_bbox,
+                        }
+                        for ev in candidate.semantic_evidence
+                    ],
+                    "relation_evidence": [
+                        {
+                            "source_concept": rel.source_concept,
+                            "relation": rel.relation,
+                            "target_concept": rel.target_concept,
+                            "confidence": rel.confidence,
+                            "status": rel.status,
+                            "provenance": rel.provenance,
+                            "evidence_level": rel.evidence_level,
+                            "relation_basis": rel.relation_basis,
+                            "spatial_verified": rel.spatial_verified,
+                            "geometry_level": rel.geometry_level,
+                        }
+                        for rel in candidate.relation_evidence
+                    ],
+                    "negative_evidence": negative_evidence,
+                    "score_breakdown": {
+                        "vector_score": vector_score,
+                        "semantic_evidence_score": semantic_score,
+                        "relation_evidence_score": relation_score,
+                        "quality_score": quality_score,
+                        "negative_penalty": negative_penalty,
+                        "final_score": final_score,
+                    },
                     "explanation": {
-                        "matched_required_atoms": [
-                            {
-                                "query_atom": alignment["query_atom"],
-                                "matched_atoms": [
-                                    match["atom_name"]
-                                    for match in alignment["matches"]
-                                    if match["atom_name"] in candidate_atom_set
-                                ],
-                            }
-                            for alignment in aligned_required
-                            if any(
-                                match["atom_name"] in candidate_atom_set
-                                for match in alignment["matches"]
-                            )
-                        ],
-                        "matched_required_relations": [
-                            {
-                                "query_relation": alignment["query_relation"],
-                                "matched_relations": self._collect_relation_matches(
-                                    candidate_relations,
-                                    alignment["group"],
-                                ),
-                            }
-                            for alignment in aligned_required_relations
-                            if self._collect_relation_matches(candidate_relations, alignment["group"])
-                        ],
-                        "excluded_atoms_checked": [
-                            {
-                                "query_atom": alignment["query_atom"],
-                                "matched_atoms": [
-                                    match["atom_name"]
-                                    for match in alignment["matches"]
-                                ],
-                            }
-                            for alignment in aligned_excluded
-                        ],
-                        "excluded_relations_checked": [
-                            {
-                                "query_relation": alignment["query_relation"],
-                                "matched_relations": self._collect_relation_matches(
-                                    candidate_relations,
-                                    alignment["group"],
-                                ),
-                            }
-                            for alignment in aligned_excluded_relations
-                        ],
+                        "matched_concepts": matched_concepts,
+                        "matched_relations": matched_relations,
                     },
                 }
             )
-
         reranked.sort(key=lambda item: item["score"], reverse=True)
-        top_results = reranked[:top_k]
-
+        unresolved_terms = sorted(
+            set(
+                spec.unresolved_terms
+                + unmatched_required
+                + unmatched_excluded
+                + [
+                    rel["query_relation"]["source_concept"]
+                    for rel in unmatched_required_relations + unmatched_excluded_relations
+                    if rel.get("source_unmatched")
+                ]
+                + [
+                    rel["query_relation"]["target_concept"]
+                    for rel in unmatched_required_relations + unmatched_excluded_relations
+                    if rel.get("target_unmatched")
+                ]
+            )
+        )
         return {
             "query_text": query_text,
             "task_spec": asdict(spec),
-            "aligned_atoms": {
+            "aligned_concepts": {
                 "required": aligned_required,
                 "excluded": aligned_excluded,
             },
@@ -279,7 +540,7 @@ class QueryService:
                 "required": aligned_required_relations,
                 "excluded": aligned_excluded_relations,
             },
-            "unmatched_atoms": {
+            "unmatched_concepts": {
                 "required": unmatched_required,
                 "excluded": unmatched_excluded,
             },
@@ -287,6 +548,12 @@ class QueryService:
                 "required": unmatched_required_relations,
                 "excluded": unmatched_excluded_relations,
             },
-            "results": top_results,
+            "unresolved_terms": unresolved_terms,
+            "results": reranked[:top_k],
             "candidate_count": len(candidates),
+            "candidate_breakdown": {
+                "vector_candidates": len(vector_candidates),
+                "graph_candidates": len(graph_candidates),
+                "union_candidates": len(candidates),
+            },
         }

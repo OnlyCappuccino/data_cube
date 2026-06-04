@@ -1,140 +1,533 @@
-﻿{
-  "version": 1,
+{
+  "version": 2,
+  "description": "Ontology for patch-level semantic evidence data cubes. Concepts, aliases, relation constraints, metadata context, and derived rules are configured here.",
   "concepts": [
     {
       "name": "water_body",
-      "aliases": ["water", "surface_water", "waterbody", "水体", "水面"],
+      "aliases": [
+        "water",
+        "surface_water",
+        "waterbody",
+        "open_water",
+        "permanent_water",
+        "ordinary_water",
+        "\u6c34\u4f53",
+        "\u6c34\u9762",
+        "\u5f00\u653e\u6c34\u9762",
+        "\u666e\u901a\u6c34\u4f53",
+        "\u5730\u8868\u6c34"
+      ],
       "type": "hydro",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "flood_water",
-      "aliases": ["flood", "inundation", "flooded_water", "flood_inundation", "积水", "洪水", "内涝", "洪涝水体", "淹没水体", "水淹区域"],
+      "aliases": [
+        "flood",
+        "inundation",
+        "floodwater",
+        "flooded_water",
+        "flood_inundation",
+        "ponding",
+        "stormwater",
+        "standing_water",
+        "waterlogged",
+        "\u5185\u6d9d",
+        "\u6d2a\u6c34",
+        "\u6d2a\u6d9d",
+        "\u79ef\u6c34",
+        "\u6c34\u6df9",
+        "\u6df9\u6ca1\u6c34\u4f53",
+        "\u6d2a\u6d9d\u6c34\u4f53",
+        "\u79ef\u6c34\u533a\u57df"
+      ],
       "type": "hydro",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
+    },
+    {
+      "name": "flood_event_context",
+      "aliases": [
+        "event_context",
+        "post_event_flood",
+        "disaster_context",
+        "flood_event",
+        "\u6d2a\u6c34\u4e8b\u4ef6\u4e0a\u4e0b\u6587",
+        "\u6d2a\u6d9d\u4e8b\u4ef6",
+        "\u707e\u540e\u5f71\u50cf",
+        "\u4e8b\u4ef6\u533a\u57df",
+        "\u707e\u5bb3\u4e0a\u4e0b\u6587"
+      ],
+      "type": "context",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "context_only"
     },
     {
       "name": "building",
-      "aliases": ["residence", "residences", "house", "urban_building", "建筑", "房屋", "楼房"],
+      "aliases": [
+        "residence",
+        "residences",
+        "house",
+        "urban_building",
+        "structure",
+        "rooftop",
+        "building_object",
+        "\u5efa\u7b51",
+        "\u623f\u5c4b",
+        "\u697c\u623f",
+        "\u5efa\u7b51\u7269",
+        "\u5c4b\u9876"
+      ],
       "type": "built",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "road",
-      "aliases": ["street", "highway", "道路", "路面", "公路"],
+      "aliases": [
+        "street",
+        "highway",
+        "roadway",
+        "road_surface",
+        "\u9053\u8def",
+        "\u8def\u9762",
+        "\u516c\u8def",
+        "\u8857\u9053"
+      ],
       "type": "transport",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "cloud",
-      "aliases": ["clouds", "cloud_cover", "云", "云层"],
+      "aliases": [
+        "clouds",
+        "cloud_cover",
+        "cloud_obstruction",
+        "\u4e91",
+        "\u4e91\u5c42",
+        "\u4e91\u906e\u6321"
+      ],
       "type": "artifact",
       "negative": true,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "negative_visual"
     },
     {
       "name": "shadow",
-      "aliases": ["cloud_shadow", "terrain_shadow", "阴影", "云影"],
+      "aliases": [
+        "cloud_shadow",
+        "terrain_shadow",
+        "shadow_area",
+        "\u9634\u5f71",
+        "\u4e91\u5f71",
+        "\u5efa\u7b51\u9634\u5f71"
+      ],
       "type": "artifact",
       "negative": true,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "negative_visual"
     },
     {
       "name": "dark_roof",
-      "aliases": ["dark_building_roof", "dark_surface", "深色屋顶", "黑色屋顶"],
+      "aliases": [
+        "dark_building_roof",
+        "dark_surface",
+        "dark_roof",
+        "\u6df1\u8272\u5c4b\u9876",
+        "\u9ed1\u8272\u5c4b\u9876",
+        "\u6697\u8272\u5c4b\u9876"
+      ],
       "type": "artifact",
       "negative": true,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "negative_visual"
     },
     {
       "name": "vegetation",
-      "aliases": ["greenery", "plant", "植被", "绿地"],
+      "aliases": [
+        "greenery",
+        "plant",
+        "grass",
+        "\u690d\u88ab",
+        "\u7eff\u5730",
+        "\u8349\u5730"
+      ],
       "type": "landcover",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "forest",
-      "aliases": ["woodland", "树林", "森林"],
+      "aliases": [
+        "woodland",
+        "trees",
+        "\u6811\u6797",
+        "\u68ee\u6797"
+      ],
       "type": "landcover",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "farmland",
-      "aliases": ["crop", "agriculture", "农田", "耕地"],
+      "aliases": [
+        "crop",
+        "agriculture",
+        "cropland",
+        "\u519c\u7530",
+        "\u8015\u5730"
+      ],
       "type": "landcover",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "wetland",
-      "aliases": ["marsh", "swamp", "湿地"],
+      "aliases": [
+        "marsh",
+        "swamp",
+        "\u6e7f\u5730",
+        "\u6cbc\u6cfd"
+      ],
       "type": "landcover",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
-    },
-    {
-      "name": "urban_area",
-      "aliases": ["urban", "city", "城区", "城市"],
-      "type": "built",
-      "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "bare_soil",
-      "aliases": ["soil", "裸地", "裸土"],
+      "aliases": [
+        "bare_ground",
+        "soil",
+        "\u88f8\u571f",
+        "\u88f8\u5730"
+      ],
       "type": "landcover",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "snow_ice",
-      "aliases": ["snow", "ice", "积雪", "冰雪"],
-      "type": "cryosphere",
-      "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "aliases": [
+        "snow",
+        "ice",
+        "snow_ice",
+        "\u79ef\u96ea",
+        "\u51b0\u96ea"
+      ],
+      "type": "landcover",
+      "negative": true,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "negative_visual"
     },
     {
       "name": "river",
-      "aliases": ["river_channel", "河流", "河道"],
+      "aliases": [
+        "stream",
+        "watercourse",
+        "river_channel",
+        "\u6cb3\u6d41",
+        "\u6cb3\u9053"
+      ],
       "type": "hydro",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "lake",
-      "aliases": ["lake_water", "湖泊", "湖"],
+      "aliases": [
+        "pond",
+        "lake_water",
+        "\u6e56\u6cca",
+        "\u6c60\u5858"
+      ],
       "type": "hydro",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
     },
     {
       "name": "reservoir",
-      "aliases": ["water_reservoir", "水库"],
+      "aliases": [
+        "dam_lake",
+        "reservoir_water",
+        "\u6c34\u5e93",
+        "\u84c4\u6c34\u6c60"
+      ],
       "type": "hydro",
       "negative": false,
-      "allowed_relations": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"]
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
+    },
+    {
+      "name": "urban_area",
+      "aliases": [
+        "built_up",
+        "urban",
+        "settlement",
+        "city_area",
+        "\u57ce\u5e02\u533a\u57df",
+        "\u5c45\u6c11\u533a",
+        "\u5efa\u6210\u533a",
+        "\u57ce\u533a"
+      ],
+      "type": "context",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "atomic_visual"
+    },
+    {
+      "name": "suspected_flood_water",
+      "aliases": [
+        "flood_water_candidate",
+        "suspected_inundated_water",
+        "suspected_floodwater",
+        "\u7591\u4f3c\u6d2a\u6d9d\u6c34\u4f53",
+        "\u7591\u4f3c\u79ef\u6c34",
+        "\u7591\u4f3c\u6c34\u6df9\u533a\u57df"
+      ],
+      "type": "derived",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "derived_rule"
+    },
+    {
+      "name": "flooded_building_candidate",
+      "aliases": [
+        "suspected_flooded_building",
+        "flooded_structure_candidate",
+        "\u7591\u4f3c\u6c34\u6df9\u5efa\u7b51",
+        "\u7591\u4f3c\u53d7\u6df9\u5efa\u7b51",
+        "\u6d2a\u6d9d\u5efa\u7b51\u5019\u9009",
+        "\u6c34\u6df9\u5efa\u7b51"
+      ],
+      "type": "derived",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "derived_rule"
+    },
+    {
+      "name": "cloud_free_urban_patch",
+      "aliases": [
+        "clear_urban_patch",
+        "cloud_free_urban",
+        "\u65e0\u4e91\u57ce\u5e02\u6837\u672c",
+        "\u6e05\u6670\u5efa\u7b51\u6837\u672c",
+        "\u65e0\u4e91\u57ce\u533a"
+      ],
+      "type": "derived",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "derived_rule"
+    },
+    {
+      "name": "water_near_building_candidate",
+      "aliases": [
+        "water_near_building",
+        "water near building",
+        "\u6c34\u4f53\u90bb\u8fd1\u5efa\u7b51",
+        "\u5efa\u7b51\u9644\u8fd1\u6c34\u4f53",
+        "\u4e34\u6c34\u5efa\u7b51\u5019\u9009"
+      ],
+      "type": "derived",
+      "negative": false,
+      "allowed_relations": [
+        "cooccurs_with",
+        "visually_associated_with",
+        "contextually_related_to",
+        "suspected_inundation",
+        "near_uncertain",
+        "possible_confusion_with"
+      ],
+      "fusion_policy": "derived_rule"
     }
   ],
   "relations": {
-    "weak_semantic": ["cooccurs_with", "visually_associated_with", "contextually_related_to", "suspected_inundation", "near_uncertain", "possible_confusion_with"],
-    "future_geometric": ["intersects", "overlaps", "inside", "contains", "adjacent_to"]
+    "weak_semantic": [
+      "cooccurs_with",
+      "visually_associated_with",
+      "contextually_related_to",
+      "suspected_inundation",
+      "near_uncertain",
+      "possible_confusion_with"
+    ],
+    "future_geometric": [
+      "intersects",
+      "overlaps",
+      "inside",
+      "contains",
+      "adjacent_to"
+    ]
   },
   "relation_rules": [
     {
       "source": "water_body",
-      "relation": "suspected_inundation",
+      "relation": "visually_associated_with",
       "target": "building"
     },
     {
       "source": "water_body",
-      "relation": "suspected_inundation",
-      "target": "road"
+      "relation": "near_uncertain",
+      "target": "building"
     },
     {
       "source": "flood_water",
@@ -143,6 +536,16 @@
     },
     {
       "source": "flood_water",
+      "relation": "suspected_inundation",
+      "target": "road"
+    },
+    {
+      "source": "suspected_flood_water",
+      "relation": "suspected_inundation",
+      "target": "building"
+    },
+    {
+      "source": "suspected_flood_water",
       "relation": "suspected_inundation",
       "target": "road"
     },
@@ -159,7 +562,245 @@
     {
       "source": "cloud",
       "relation": "possible_confusion_with",
-      "target": "shadow"
+      "target": "water_body"
+    }
+  ],
+  "metadata_rules": [
+    {
+      "concept": "flood_event_context",
+      "value": 1.0,
+      "any_of": [
+        {
+          "field": "event_type",
+          "contains_any": [
+            "flood",
+            "inundation",
+            "\u6d2a\u6c34",
+            "\u6d2a\u6d9d",
+            "\u5185\u6d9d"
+          ]
+        },
+        {
+          "field": "disaster_type",
+          "contains_any": [
+            "flood",
+            "inundation",
+            "\u6d2a\u6c34",
+            "\u6d2a\u6d9d",
+            "\u5185\u6d9d"
+          ]
+        },
+        {
+          "field": "event_name",
+          "contains_any": [
+            "flood",
+            "hurricane",
+            "harvey",
+            "\u6d2a\u6c34",
+            "\u6d2a\u6d9d"
+          ]
+        },
+        {
+          "field": "source_dataset",
+          "contains_any": [
+            "spacenet8",
+            "sn8"
+          ]
+        }
+      ]
+    },
+    {
+      "concept": "urban_area",
+      "value": 0.8,
+      "any_of": [
+        {
+          "field": "landscape",
+          "contains_any": [
+            "urban",
+            "settlement",
+            "\u57ce\u5e02",
+            "\u5c45\u6c11\u533a",
+            "\u5efa\u6210\u533a"
+          ]
+        },
+        {
+          "field": "aoi_type",
+          "contains_any": [
+            "urban",
+            "built"
+          ]
+        }
+      ]
+    }
+  ],
+  "probe_label_columns": {
+    "building": "has_building",
+    "road": "has_road",
+    "water_body": "has_water_body",
+    "flood_water": "has_flood_water",
+    "flooded_building_candidate": "is_flooded_building",
+    "cloud": "has_cloud",
+    "shadow": "has_shadow",
+    "dark_roof": "has_dark_roof"
+  },
+  "derived_rules": [
+    {
+      "concept": "suspected_flood_water",
+      "source": "derived_rule",
+      "present_threshold": 0.7,
+      "uncertain_threshold": 0.45,
+      "supports": [
+        {
+          "concept": "flood_water",
+          "weight": 0.45
+        },
+        {
+          "concept": "water_body",
+          "weight": 0.2
+        },
+        {
+          "concept": "flood_event_context",
+          "weight": 0.25
+        },
+        {
+          "field": "temporal_change_water",
+          "weight": 0.15
+        }
+      ],
+      "inhibitors": [
+        {
+          "field": "permanent_water_penalty",
+          "weight": 0.2
+        },
+        {
+          "concept": "cloud",
+          "weight": 0.15,
+          "threshold": 0.75
+        },
+        {
+          "concept": "shadow",
+          "weight": 0.1,
+          "threshold": 0.75
+        },
+        {
+          "concept": "dark_roof",
+          "weight": 0.1,
+          "threshold": 0.75
+        }
+      ]
+    },
+    {
+      "concept": "flooded_building_candidate",
+      "source": "derived_rule",
+      "present_threshold": 0.68,
+      "uncertain_threshold": 0.45,
+      "supports": [
+        {
+          "concept": "suspected_flood_water",
+          "weight": 0.5
+        },
+        {
+          "concept": "building",
+          "weight": 0.35
+        },
+        {
+          "concept": "urban_area",
+          "weight": 0.1
+        },
+        {
+          "concept": "road",
+          "weight": 0.05
+        },
+        {
+          "relation": "suspected_inundation",
+          "source": "suspected_flood_water",
+          "target": "building",
+          "weight": 0.1
+        }
+      ],
+      "inhibitors": [
+        {
+          "concept": "cloud",
+          "weight": 0.15,
+          "threshold": 0.8
+        },
+        {
+          "concept": "shadow",
+          "weight": 0.12,
+          "threshold": 0.8
+        },
+        {
+          "concept": "dark_roof",
+          "weight": 0.1,
+          "threshold": 0.85
+        }
+      ]
+    },
+    {
+      "concept": "cloud_free_urban_patch",
+      "source": "derived_rule",
+      "present_threshold": 0.7,
+      "uncertain_threshold": 0.45,
+      "supports": [
+        {
+          "concept": "building",
+          "weight": 0.45
+        },
+        {
+          "concept": "urban_area",
+          "weight": 0.35
+        },
+        {
+          "concept": "road",
+          "weight": 0.2
+        }
+      ],
+      "inhibitors": [
+        {
+          "concept": "cloud",
+          "weight": 0.3,
+          "threshold": 0.65
+        },
+        {
+          "concept": "shadow",
+          "weight": 0.2,
+          "threshold": 0.75
+        }
+      ]
+    },
+    {
+      "concept": "water_near_building_candidate",
+      "source": "derived_rule",
+      "present_threshold": 0.68,
+      "uncertain_threshold": 0.45,
+      "supports": [
+        {
+          "concept": "water_body",
+          "weight": 0.45
+        },
+        {
+          "concept": "building",
+          "weight": 0.35
+        },
+        {
+          "relation": "visually_associated_with",
+          "source": "water_body",
+          "target": "building",
+          "weight": 0.2
+        }
+      ],
+      "inhibitors": [
+        {
+          "concept": "cloud",
+          "weight": 0.15,
+          "threshold": 0.8
+        },
+        {
+          "concept": "shadow",
+          "weight": 0.1,
+          "threshold": 0.85
+        }
+      ]
     }
   ]
 }

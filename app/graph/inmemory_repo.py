@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.domain import CandidatePatch, PatchRecord, RelationEvidence, SemanticConceptMatch
+from app.domain import CandidatePatch, PatchRecord, RelationEvidence, SemanticConceptMatch, SemanticEvidence
 from app.services.vector_math import cosine_similarity
 
 
@@ -11,6 +11,15 @@ class InMemoryGraphRepository:
 
     def ensure_schema(self) -> None:
         return None
+
+    @staticmethod
+    def _normalize_similarity(score: float) -> float:
+        return max(0.0, min(1.0, (float(score) + 1.0) / 2.0))
+
+    @staticmethod
+    def _evidence_confidence(evidence: SemanticEvidence) -> float:
+        raw_score = evidence.fused_confidence if evidence.fused_confidence is not None else evidence.confidence
+        return max(0.0, min(1.0, float(raw_score)))
 
     def upsert_patch(self, patch: PatchRecord) -> None:
         self._patches[patch.patch_id] = patch
@@ -131,8 +140,29 @@ class InMemoryGraphRepository:
         return {
             item.concept
             for item in patch.semantic_evidence
-            if item.status == "present" and (item.fused_confidence or item.confidence) >= present_threshold
+            if item.status == "present"
         }
+
+    @staticmethod
+    def _graph_score_for_patch(
+        patch: PatchRecord,
+        required_concept_groups: list[list[str]],
+        present_threshold: float,
+    ) -> float:
+        if not required_concept_groups:
+            return 0.0
+        group_scores: list[float] = []
+        for group in required_concept_groups:
+            matches = [
+                InMemoryGraphRepository._evidence_confidence(item)
+                for item in patch.semantic_evidence
+                if item.status == "present"
+                and item.concept in set(group)
+            ]
+            if not matches:
+                return 0.0
+            group_scores.append(max(matches))
+        return float(sum(group_scores) / len(group_scores))
 
     @staticmethod
     def _to_candidate_patch(
@@ -175,7 +205,7 @@ class InMemoryGraphRepository:
                 for group in required_relation_groups
             ):
                 continue
-            vector_score = cosine_similarity(query_embedding, patch.embedding)
+            vector_score = self._normalize_similarity(cosine_similarity(query_embedding, patch.embedding))
             candidates.append(self._to_candidate_patch(patch, vector_score=vector_score))
 
         candidates.sort(key=lambda item: item.vector_score or -1.0, reverse=True)
@@ -192,7 +222,7 @@ class InMemoryGraphRepository:
     ) -> list[CandidatePatch]:
         if not required_concept_groups and not required_relation_groups:
             return []
-        candidates: list[CandidatePatch] = []
+        scored_candidates: list[tuple[float, CandidatePatch]] = []
         for patch in self._patches.values():
             if not self._passes_filters(patch.metadata, filters):
                 continue
@@ -204,9 +234,82 @@ class InMemoryGraphRepository:
                 for group in required_relation_groups
             ):
                 continue
-            candidates.append(self._to_candidate_patch(patch, vector_score=None))
-        candidates.sort(key=lambda item: item.patch_id)
-        return candidates[:limit]
+            graph_score = self._graph_score_for_patch(patch, required_concept_groups, present_threshold)
+            scored_candidates.append((graph_score, self._to_candidate_patch(patch, vector_score=None)))
+        scored_candidates.sort(key=lambda item: (-item[0], item[1].patch_id))
+        return [item[1] for item in scored_candidates[:limit]]
+
+
+    def get_patch_embeddings(self, patch_ids: list[str] | None = None) -> dict[str, list[float]]:
+        wanted = set(patch_ids) if patch_ids is not None else None
+        return {
+            patch_id: list(patch.embedding)
+            for patch_id, patch in self._patches.items()
+            if wanted is None or patch_id in wanted
+        }
+
+    def get_patches(self, patch_ids: list[str] | None = None, limit: int | None = None) -> list[CandidatePatch]:
+        wanted = set(patch_ids) if patch_ids is not None else None
+        rows = [
+            self._to_candidate_patch(patch, vector_score=None)
+            for patch_id, patch in sorted(self._patches.items())
+            if wanted is None or patch_id in wanted
+        ]
+        if limit is not None and limit > 0:
+            rows = rows[: int(limit)]
+        return rows
+
+    def graph_summary(self) -> dict[str, object]:
+        label_counts = {"Patch": len(self._patches), "Concept": len(self._concept_embeddings)}
+        evidence_status_counts: dict[str, int] = {}
+        source_counts: dict[str, int] = {}
+        top_concepts: dict[tuple[str, str], int] = {}
+        patch_rows: list[dict[str, object]] = []
+        relation_count = 0
+        for patch_id, patch in sorted(self._patches.items()):
+            present_count = 0
+            uncertain_count = 0
+            absent_count = 0
+            relation_count += len(patch.relation_evidence)
+            for evidence in patch.semantic_evidence:
+                status = evidence.status or "unknown"
+                evidence_status_counts[status] = evidence_status_counts.get(status, 0) + 1
+                source = evidence.source or "unknown"
+                source_counts[source] = source_counts.get(source, 0) + 1
+                key = (evidence.concept, status)
+                top_concepts[key] = top_concepts.get(key, 0) + 1
+                if status == "present":
+                    present_count += 1
+                elif status == "uncertain":
+                    uncertain_count += 1
+                elif status == "absent":
+                    absent_count += 1
+            patch_rows.append(
+                {
+                    "patch_id": patch_id,
+                    "evidence_count": len(patch.semantic_evidence),
+                    "present_count": present_count,
+                    "uncertain_count": uncertain_count,
+                    "absent_count": absent_count,
+                }
+            )
+        label_counts["SemanticEvidence"] = sum(evidence_status_counts.values())
+        relation_counts = {"EVIDENCE_RELATION": relation_count} if relation_count else {}
+        zero_present = sum(1 for row in patch_rows if int(row["present_count"]) == 0)
+        top_concept_rows = [
+            {"concept": concept, "status": status, "count": count}
+            for (concept, status), count in sorted(top_concepts.items(), key=lambda item: item[1], reverse=True)[:50]
+        ]
+        return {
+            "label_counts": label_counts,
+            "relationship_counts": relation_counts,
+            "evidence_status_counts": evidence_status_counts,
+            "evidence_source_counts": source_counts,
+            "patch_count": len(self._patches),
+            "zero_present_patch_count": zero_present,
+            "sample_patches": sorted(patch_rows, key=lambda row: (int(row["present_count"]), str(row["patch_id"])))[:20],
+            "top_concepts": top_concept_rows,
+        }
 
     def delete_patch(self, patch_id: str, delete_orphan_concepts: bool = True) -> dict[str, object]:
         removed = self._patches.pop(patch_id, None)
@@ -231,6 +334,21 @@ class InMemoryGraphRepository:
             "relations_deleted": relations_deleted,
             "evidence_deleted": evidence_deleted,
             "remaining_patches": len(self._patches),
+        }
+
+    def purge_all(self) -> dict[str, object]:
+        patches_before = len(self._patches)
+        evidence_before = sum(len(patch.semantic_evidence) for patch in self._patches.values())
+        relations_before = sum(len(patch.relation_evidence) for patch in self._patches.values())
+        concepts_before = len(self._concept_embeddings)
+        self._patches.clear()
+        self._concept_embeddings.clear()
+        return {
+            "patches_deleted": patches_before,
+            "evidence_deleted": evidence_before,
+            "relations_deleted": relations_before,
+            "concepts_deleted": concepts_before,
+            "remaining_patches": 0,
         }
 
     def close(self) -> None:

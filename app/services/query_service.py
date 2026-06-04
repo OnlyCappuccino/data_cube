@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Callable
 
-from app.domain import RelationEvidence, SemanticEvidence
+from app.domain import RelationEvidence, SemanticEvidence, TaskCancelledError
 from app.graph.base import GraphRepository
 from app.services.model_gateway_client import ModelGateway
 from app.services.ontology import Ontology
+from app.services.semantic_graph import parse_relation_constraints_from_query_text
 from app.services.vector_math import cosine_similarity
 
 
@@ -51,6 +52,10 @@ class QueryService:
         reproject_component = float(reproject_ok) if isinstance(reproject_ok, (int, float)) else 0.5
         score = 0.25 * cloud_component + 0.25 * invalid_component + 0.25 * geo_component + 0.25 * reproject_component
         return max(0.0, min(1.0, score))
+
+    @staticmethod
+    def _normalize_similarity(score: float) -> float:
+        return max(0.0, min(1.0, (float(score) + 1.0) / 2.0))
 
     def _align_term(
         self,
@@ -176,8 +181,6 @@ class QueryService:
             if (ev.status or "").strip().lower() != "present":
                 continue
             confidence = ev.fused_confidence if ev.fused_confidence is not None else ev.confidence
-            if confidence < present_threshold:
-                continue
             current = concept_map.get(ev.concept)
             if current is None:
                 concept_map[ev.concept] = ev
@@ -374,14 +377,158 @@ class QueryService:
                     merged[row.patch_id] = row
         return list(merged.values())
 
+    def _normalize_query_relation_intent(
+        self,
+        relations: list[RelationEvidence],
+        query_text: str,
+    ) -> list[RelationEvidence]:
+        flood_intent = any(
+            token in (query_text or "").lower()
+            for token in ("内涝", "洪水", "洪涝", "积水", "水淹", "淹没", "flood", "inundat", "ponding")
+        )
+        normalized: list[RelationEvidence] = []
+        seen: set[tuple[str, str, str, str]] = set()
+        for relation in relations:
+            src_ref = self.ontology.resolve(relation.source_concept)
+            tgt_ref = self.ontology.resolve(relation.target_concept)
+            src = src_ref.name if hasattr(src_ref, "name") else relation.source_concept
+            tgt = tgt_ref.name if hasattr(tgt_ref, "name") else relation.target_concept
+            rel_name = relation.relation
+            if (
+                flood_intent
+                and src == "flood_water"
+                and tgt in {"building", "road"}
+                and rel_name in {"visually_associated_with", "contextually_related_to", "cooccurs_with"}
+            ):
+                rel_name = "suspected_inundation"
+            item = RelationEvidence(
+                source_concept=src,
+                relation=rel_name,
+                target_concept=tgt,
+                confidence=relation.confidence,
+                provenance=relation.provenance,
+                status=relation.status,
+                relation_id=relation.relation_id,
+                patch_id=relation.patch_id,
+                source_evidence_id=relation.source_evidence_id,
+                target_evidence_id=relation.target_evidence_id,
+                source=relation.source,
+                evidence_text=relation.evidence_text,
+                run_id=relation.run_id,
+                model_version=relation.model_version,
+                evidence_level=relation.evidence_level,
+                spatial_verified=relation.spatial_verified,
+                relation_basis=relation.relation_basis,
+                geometry_level=relation.geometry_level,
+            )
+            key = (item.source_concept, item.relation, item.target_concept, item.status or "present")
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized.append(item)
+        return normalized
+
     def process_query(
         self,
         query_text: str,
         top_k: int,
         filters: dict[str, Any] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        def _check_cancel() -> None:
+            if should_cancel is not None and should_cancel():
+                raise TaskCancelledError("Task canceled by user.")
+
+        _check_cancel()
         spec = self.model_gateway.decompose_task(query_text)
+        ontology_text_matches = self.ontology.match_query_text(query_text)
+        ontology_names = set(self.ontology.list_concept_names())
+        has_cjk_query = any("\u4e00" <= ch <= "\u9fff" for ch in query_text or "")
+        # Query semantics come from ontology aliases as well as the LLM parser.
+        # This keeps task concepts configurable instead of hard-coded in Python.
+        if ontology_text_matches.required and has_cjk_query:
+            # Local LLMs often return malformed mixed tokens for Chinese phrases, e.g. `water_淹`.
+            # When ontology aliases matched the same query text, keep canonical ontology concepts
+            # and drop unresolved OOV fragments so they do not become extra AND filters.
+            canonical_required: list[str] = []
+            for term in spec.required_concepts:
+                resolved = self.ontology.resolve(term)
+                if hasattr(resolved, "name"):
+                    concept_name = resolved.name
+                else:
+                    concept_name = term if term in ontology_names else ""
+                if concept_name and concept_name not in canonical_required:
+                    canonical_required.append(concept_name)
+            for concept_name in sorted(ontology_text_matches.required):
+                if concept_name not in canonical_required and concept_name not in spec.excluded_concepts:
+                    canonical_required.append(concept_name)
+            spec.required_concepts = canonical_required
+        elif not spec.required_concepts:
+            for concept_name in sorted(ontology_text_matches.required):
+                if concept_name not in spec.required_concepts and concept_name not in spec.excluded_concepts:
+                    spec.required_concepts.append(concept_name)
+
+        for concept_name in sorted(ontology_text_matches.excluded):
+            if concept_name not in spec.excluded_concepts:
+                spec.excluded_concepts.append(concept_name)
+        for concept_name in sorted(set(spec.excluded_concepts)):
+            if concept_name in spec.required_concepts:
+                spec.required_concepts = [item for item in spec.required_concepts if item != concept_name]
+
+        relation_keys = {
+            (rel.source_concept, rel.relation, rel.target_concept)
+            for rel in spec.required_relations
+        }
+        for relation in parse_relation_constraints_from_query_text(query_text):
+            key = (relation.source_concept, relation.relation, relation.target_concept)
+            if key not in relation_keys:
+                spec.required_relations.append(relation)
+                relation_keys.add(key)
+        spec.required_relations = self._normalize_query_relation_intent(spec.required_relations, query_text)
+        spec.excluded_relations = self._normalize_query_relation_intent(spec.excluded_relations, query_text)
+
+        # If a compound/derived task concept is matched from ontology aliases, avoid over-constraining
+        # the query by also requiring every atomic support concept separately. The derived concept's
+        # own evidence already encodes its support/inhibitor rule. This is generic: it uses ontology
+        # derived rules, not task-specific concept names.
+        derived_required = {
+            item
+            for item in spec.required_concepts
+            if (self.ontology.get(item) is not None and self.ontology.get(item).fusion_policy == "derived_rule")
+        }
+        if derived_required:
+            rule_by_concept = {rule.concept: rule for rule in self.ontology.derived_rules}
+
+            def _collect_atomic_supports(concept_name: str, seen: set[str] | None = None) -> set[str]:
+                seen = seen or set()
+                if concept_name in seen:
+                    return set()
+                seen.add(concept_name)
+                rule = rule_by_concept.get(concept_name)
+                if rule is None:
+                    return set()
+                out: set[str] = set()
+                for dep in rule.supports:
+                    if dep.kind != "concept" or not dep.concept:
+                        continue
+                    dep_meta = self.ontology.get(dep.concept)
+                    if dep_meta is None:
+                        continue
+                    if dep_meta.fusion_policy == "derived_rule":
+                        out.update(_collect_atomic_supports(dep.concept, seen))
+                    else:
+                        out.add(dep.concept)
+                return out
+
+            derived_supports: set[str] = set()
+            for concept_name in derived_required:
+                derived_supports.update(_collect_atomic_supports(concept_name))
+            spec.required_concepts = [
+                item for item in spec.required_concepts if item not in derived_supports or item in derived_required
+            ]
+
         known_concepts = set(self.ontology.list_concept_names()) | self.graph_repository.get_known_concepts()
+        _check_cancel()
 
         aligned_required, unmatched_required = self._align_terms(spec.required_concepts, known_concepts)
         aligned_excluded, unmatched_excluded = self._align_terms(spec.excluded_concepts, known_concepts)
@@ -392,6 +539,7 @@ class QueryService:
             spec.excluded_relations,
             known_concepts,
         )
+        _check_cancel()
 
         query_embedding = self.model_gateway.embed_text(query_text)
         required_concept_groups = [
@@ -410,20 +558,23 @@ class QueryService:
             present_threshold=self.present_threshold,
             relation_threshold=self.relation_accept_threshold,
         )
+        _check_cancel()
         graph_candidates: list[Any] = []
         if required_concept_groups:
             graph_candidates = self.graph_repository.query_graph_candidates(
                 required_concept_groups=required_concept_groups,
-                required_relation_groups=[],
+                required_relation_groups=required_relation_groups,
                 limit=candidate_limit,
                 filters=filters,
                 present_threshold=self.present_threshold,
                 relation_threshold=self.relation_accept_threshold,
             )
         candidates = self._merge_candidate_lists(vector_candidates, graph_candidates)
+        _check_cancel()
 
         reranked: list[dict[str, Any]] = []
         for candidate in candidates:
+            _check_cancel()
             evidence_map_all = self._collect_best_evidence_by_concept(candidate.semantic_evidence)
             present_evidence_map = self._collect_present_evidence_by_concept(
                 candidate.semantic_evidence,
@@ -437,9 +588,9 @@ class QueryService:
             if required_concept_groups and len(matched_concepts) < len(required_concept_groups):
                 continue
             vector_score = (
-                candidate.vector_score
+                max(0.0, min(1.0, float(candidate.vector_score)))
                 if candidate.vector_score is not None
-                else cosine_similarity(query_embedding, candidate.embedding)
+                else self._normalize_similarity(cosine_similarity(query_embedding, candidate.embedding))
             )
             quality_score = self._quality_score(candidate.metadata)
             strong_exclude, negative_penalty, negative_evidence = self._compute_negative_penalty(
@@ -473,7 +624,13 @@ class QueryService:
                             "confidence": ev.fused_confidence if ev.fused_confidence is not None else ev.confidence,
                             "clip_score": ev.clip_score,
                             "mllm_score": ev.mllm_score,
+                            "mllm_raw_status": ev.mllm_raw_status,
+                            "mllm_raw_confidence": ev.mllm_raw_confidence,
+                            "mllm_presence_score": ev.mllm_presence_score,
                             "source": ev.source,
+                            "evidence_type": ev.evidence_type,
+                            "probe_score": ev.probe_score,
+                            "probe_model_version": ev.probe_model_version,
                             "evidence_scope": ev.evidence_scope,
                             "geometry_level": ev.geometry_level,
                             "spatial_verified": ev.spatial_verified,

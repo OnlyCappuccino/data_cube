@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import math
@@ -17,16 +17,23 @@ from app.services.semantic_graph import (
 
 KEYWORD_TO_CONCEPT: dict[str, str] = {
     "water": "water_body",
+    "waterbody": "water_body",
+    "surface_water": "water_body",
     "flood": "flood_water",
     "inundat": "flood_water",
+    "ponding": "flood_water",
+    "stormwater": "flood_water",
     "flood_water": "flood_water",
     "river": "river",
     "lake": "lake",
     "reservoir": "reservoir",
     "building": "building",
     "residence": "building",
+    "house": "building",
+    "structure": "building",
     "road": "road",
     "street": "road",
+    "highway": "road",
     "forest": "forest",
     "vegetation": "vegetation",
     "crop": "farmland",
@@ -40,23 +47,35 @@ KEYWORD_TO_CONCEPT: dict[str, str] = {
     "soil": "bare_soil",
     "snow": "snow_ice",
     "ice": "snow_ice",
-    "水": "water_body",
-    "积水": "flood_water",
-    "洪水": "flood_water",
-    "洪涝": "flood_water",
-    "内涝": "flood_water",
-    "淹没": "flood_water",
-    "建筑": "building",
-    "道路": "road",
-    "路": "road",
-    "植被": "vegetation",
-    "森林": "forest",
-    "农田": "farmland",
-    "云": "cloud",
-    "阴影": "shadow",
-    "屋顶": "dark_roof",
-    "深色屋顶": "dark_roof",
-    "城市": "urban_area",
+    "\u6c34": "water_body",
+    "\u6c34\u4f53": "water_body",
+    "\u6c34\u9762": "water_body",
+    "\u5730\u8868\u6c34": "water_body",
+    "\u79ef\u6c34": "flood_water",
+    "\u6d2a\u6c34": "flood_water",
+    "\u6d2a\u6d9d": "flood_water",
+    "\u5185\u6d9d": "flood_water",
+    "\u6c34\u6df9": "flood_water",
+    "\u6df9\u6ca1": "flood_water",
+    "\u5efa\u7b51": "building",
+    "\u5efa\u7b51\u7269": "building",
+    "\u623f\u5c4b": "building",
+    "\u697c\u623f": "building",
+    "\u9053\u8def": "road",
+    "\u8def": "road",
+    "\u8def\u9762": "road",
+    "\u516c\u8def": "road",
+    "\u8857\u9053": "road",
+    "\u690d\u88ab": "vegetation",
+    "\u68ee\u6797": "forest",
+    "\u519c\u7530": "farmland",
+    "\u4e91": "cloud",
+    "\u4e91\u5c42": "cloud",
+    "\u9634\u5f71": "shadow",
+    "\u5c4b\u9876": "dark_roof",
+    "\u6df1\u8272\u5c4b\u9876": "dark_roof",
+    "\u57ce\u5e02": "urban_area",
+    "\u57ce\u533a": "urban_area",
 }
 
 NEGATION_HINTS = (
@@ -64,16 +83,37 @@ NEGATION_HINTS = (
     "without",
     "remove",
     "except",
-    "排除",
-    "去除",
-    "不要",
-    "不含",
-    "剔除",
+    "\u6392\u9664",
+    "\u53bb\u9664",
+    "\u4e0d\u8981",
+    "\u4e0d\u542b",
+    "\u5254\u9664",
+    "\u907f\u514d",
+    "\u8fc7\u6ee4",
+    "\u5ffd\u7565",
+)
+
+FLOOD_INTENT_HINTS = (
+    "flood",
+    "inundat",
+    "ponding",
+    "stormwater",
+    "\u5185\u6d9d",
+    "\u6d2a\u6c34",
+    "\u6d2a\u6d9d",
+    "\u79ef\u6c34",
+    "\u6c34\u6df9",
+    "\u6df9\u6ca1",
 )
 
 
 def _normalize(text: str) -> str:
     return text.strip().lower()
+
+
+def _has_flood_intent(text: str) -> bool:
+    raw = _normalize(text)
+    return any(hint in raw for hint in FLOOD_INTENT_HINTS)
 
 
 def _deterministic_vector(seed_text: str, dim: int = 512) -> list[float]:
@@ -138,6 +178,8 @@ def decompose_task_heuristic(text: str) -> TaskSpec:
         required_concepts=required_concepts,
         excluded_concepts=excluded_concepts,
     )
+    if _has_flood_intent(text) and "flood_water" in required_concepts:
+        required_concepts = [item for item in required_concepts if item != "water_body"]
     relation_hints = parse_relation_constraints_from_query_text(text)
     excluded_set = set(excluded_concepts)
     required_relations: list[RelationEvidence] = []
@@ -231,6 +273,42 @@ def extract_semantic_evidence_heuristic(
     unresolved_raw = metadata.get("unresolved_terms")
     unresolved_terms = [str(item) for item in unresolved_raw] if isinstance(unresolved_raw, list) else []
     return evidence, dedupe_relations(normalized_relations), unresolved_terms
+
+
+def extract_open_semantic_terms_heuristic(
+    image_uri: str,
+    metadata: dict[str, Any] | None,
+    max_terms: int = 12,
+) -> list[dict[str, Any]]:
+    metadata = metadata or {}
+    terms: list[str] = []
+    explicit = metadata.get("open_terms")
+    if isinstance(explicit, list):
+        terms.extend(str(item) for item in explicit if str(item).strip())
+    concepts = metadata.get("concepts")
+    if isinstance(concepts, list):
+        terms.extend(str(item) for item in concepts if str(item).strip())
+    terms.extend(_extract_concepts_from_text(image_uri))
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in terms:
+        term = normalize_token(raw)
+        if not term or term in seen:
+            continue
+        seen.add(term)
+        out.append(
+            {
+                "term": term,
+                "raw_label": str(raw),
+                "mllm_score": 0.82,
+                "evidence_text": "heuristic-open-term",
+                "location_region": None,
+            }
+        )
+        if len(out) >= max(1, int(max_terms)):
+            break
+    return out
 
 
 def clip_embed_text(text: str) -> list[float]:

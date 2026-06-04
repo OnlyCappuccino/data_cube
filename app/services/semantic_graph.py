@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import re
 from typing import Any
@@ -40,33 +40,14 @@ RELATION_ALIAS_MAP: dict[str, str] = {
     "within": "contextually_related_to",
     "contains": "contextually_related_to",
     "intersects": "visually_associated_with",
+    "covers": "contextually_related_to",
 }
 
 REVERSE_RELATION_MAP: dict[str, str] = {
     "inundated_by": "suspected_inundation",
+    "covered_by": "contextually_related_to",
     "inside_of": "contextually_related_to",
 }
-
-FLOOD_HINT_PATTERN = re.compile(
-    r"(积水|洪水|内涝|淹没|flood|inundat)",
-    re.IGNORECASE,
-)
-WATER_HINT_PATTERN = re.compile(
-    r"(水体|水面|water_body|surface_water|waterbody|\bwater\b)",
-    re.IGNORECASE,
-)
-BUILDING_HINT_PATTERN = re.compile(
-    r"(建筑|楼房|房屋|building|residence|residences)",
-    re.IGNORECASE,
-)
-ROAD_HINT_PATTERN = re.compile(
-    r"(道路|路面|公路|road|street|highway)",
-    re.IGNORECASE,
-)
-CLOUD_SHADOW_HINT_PATTERN = re.compile(
-    r"(云|云层|cloud).*(阴影|shadow)",
-    re.IGNORECASE,
-)
 
 
 def normalize_token(text: Any) -> str:
@@ -76,39 +57,25 @@ def normalize_token(text: Any) -> str:
     return token
 
 
-def has_flood_intent(query_text: str) -> bool:
-    return FLOOD_HINT_PATTERN.search(query_text or "") is not None
-
-
 def normalize_required_concepts_for_query_intent(
     query_text: str,
     required_concepts: list[str],
     excluded_concepts: list[str] | None = None,
 ) -> list[str]:
+    """Generic deduplication only.
+
+    Task-specific query normalization is handled by Ontology.match_query_text and ontology
+    aliases/derived_rules. Python code should not contain flood- or dataset-specific rules.
+    """
+    del query_text, excluded_concepts
     cleaned: list[str] = []
     seen: set[str] = set()
     for item in required_concepts:
         token = normalize_token(item)
-        if not token or token in seen:
-            continue
-        seen.add(token)
-        cleaned.append(token)
-
-    if not has_flood_intent(query_text):
-        return cleaned
-
-    excluded: set[str] = set()
-    if excluded_concepts:
-        excluded = {
-            normalize_token(item)
-            for item in excluded_concepts
-            if normalize_token(item)
-        }
-
-    adjusted = [item for item in cleaned if item != "water_body"]
-    if "flood_water" not in adjusted and "flood_water" not in excluded:
-        adjusted.append("flood_water")
-    return adjusted
+        if token and token not in seen:
+            seen.add(token)
+            cleaned.append(token)
+    return cleaned
 
 
 def canonicalize_relation_token(raw: Any) -> tuple[str | None, bool]:
@@ -121,10 +88,6 @@ def canonicalize_relation_token(raw: Any) -> tuple[str | None, bool]:
         return RELATION_ALIAS_MAP[token], False
     if token in REVERSE_RELATION_MAP:
         return REVERSE_RELATION_MAP[token], True
-    if "inund" in token or "flood" in token or "淹" in token or "洪" in token:
-        return "suspected_inundation", False
-    if "shadow" in token or "cloud" in token or "阴影" in token or "云" in token:
-        return "possible_confusion_with", False
     return None, False
 
 
@@ -138,21 +101,16 @@ def canonicalize_relation(
 ) -> RelationEvidence | None:
     src = normalize_token(source_concept)
     tgt = normalize_token(target_concept)
-    relation_token = normalize_token(relation)
-    if relation_token == "covers":
-        rel = "suspected_inundation" if src in {"water_body", "flood_water"} else "contextually_related_to"
-        reverse = False
-    elif relation_token == "covered_by":
-        rel = "suspected_inundation" if tgt in {"water_body", "flood_water"} else "contextually_related_to"
-        reverse = True
-    else:
-        rel, reverse = canonicalize_relation_token(relation)
+    raw_relation = normalize_token(relation)
+    rel, reverse = canonicalize_relation_token(relation)
     if not src or not tgt or rel is None:
         return None
     if reverse:
         src, tgt = tgt, src
-    if src == tgt and rel == "suspected_inundation":
-        return None
+    if raw_relation == "covers" and src in {"flood_water", "suspected_flood_water"} and tgt in {"building", "road"}:
+        rel = "suspected_inundation"
+    elif raw_relation == "covers" and src == "water_body" and tgt in {"building", "road"}:
+        rel = "visually_associated_with"
     relation_basis = "metadata" if (provenance or "").lower() == "metadata" else "mllm_text"
     return RelationEvidence(
         source_concept=src,
@@ -172,12 +130,7 @@ def dedupe_relations(relations: list[RelationEvidence]) -> list[RelationEvidence
     out: list[RelationEvidence] = []
     seen: set[tuple[str, str, str, str]] = set()
     for rel in relations:
-        key = (
-            rel.source_concept,
-            rel.relation,
-            rel.target_concept,
-            rel.status,
-        )
+        key = (rel.source_concept, rel.relation, rel.target_concept, rel.status)
         if key in seen:
             continue
         seen.add(key)
@@ -198,14 +151,7 @@ def parse_relations_from_metadata(metadata: dict[str, Any]) -> list[RelationEvid
             confidence_value = item.get("confidence")
             conf = float(confidence_value) if isinstance(confidence_value, (int, float)) else None
             status = normalize_token(item.get("status")) or "present"
-            normalized = canonicalize_relation(
-                src,
-                rel,
-                tgt,
-                confidence=conf,
-                provenance="metadata",
-                status=status,
-            )
+            normalized = canonicalize_relation(src, rel, tgt, confidence=conf, provenance="metadata", status=status)
             if normalized is not None:
                 normalized.relation_basis = "metadata"
                 parsed.append(normalized)
@@ -213,82 +159,30 @@ def parse_relations_from_metadata(metadata: dict[str, Any]) -> list[RelationEvid
             m = re.match(r"^\s*([^\s,]+)\s+([^\s,]+)\s+([^\s,]+)\s*$", item)
             if not m:
                 continue
-            normalized = canonicalize_relation(
-                source_concept=m.group(1),
-                relation=m.group(2),
-                target_concept=m.group(3),
-                provenance="metadata",
-            )
+            normalized = canonicalize_relation(m.group(1), m.group(2), m.group(3), provenance="metadata")
             if normalized is not None:
                 parsed.append(normalized)
     return dedupe_relations(parsed)
 
 
 def parse_relation_constraints_from_query_text(query_text: str) -> list[RelationEvidence]:
-    constraints: list[RelationEvidence] = []
+    """Extract a small set of high-value relation hints from natural language.
 
-    has_flood = FLOOD_HINT_PATTERN.search(query_text) is not None
-    has_water = WATER_HINT_PATTERN.search(query_text) is not None
-    has_building = BUILDING_HINT_PATTERN.search(query_text) is not None
-    has_road = ROAD_HINT_PATTERN.search(query_text) is not None
+    The hints are deliberately conservative: flood/inundation intent is mapped to
+    `flood_water -> suspected_inundation -> building`, while generic water near
+    buildings remains a weak visual association.
+    """
+    text = str(query_text or "").lower()
+    out: list[RelationEvidence] = []
+    building_pattern = r"(建筑|建筑物|房屋|楼房|屋顶|building|house|residence|structure)"
+    road_pattern = r"(道路|路面|公路|街道|road|street|highway)"
+    flood_pattern = r"(内涝|洪水|洪涝|积水|水淹|淹没|flood|inundat|ponding|stormwater)"
+    water_pattern = r"(水体|水面|地表水|普通水体|water|waterbody|surface_water)"
 
-    # Flood/inundation intent has higher priority and maps to flood_water.
-    if has_flood and has_building:
-        rel_obj = canonicalize_relation(
-            source_concept="flood_water",
-            relation="suspected_inundation",
-            target_concept="building",
-            confidence=None,
-            provenance="query_text",
-            status="uncertain",
-        )
-        if rel_obj is not None:
-            constraints.append(rel_obj)
-    if has_flood and has_road:
-        rel_obj = canonicalize_relation(
-            source_concept="flood_water",
-            relation="suspected_inundation",
-            target_concept="road",
-            confidence=None,
-            provenance="query_text",
-            status="uncertain",
-        )
-        if rel_obj is not None:
-            constraints.append(rel_obj)
-
-    # Only use generic water hints when no flood intent is present.
-    if not has_flood and has_water and has_building:
-        rel_obj = canonicalize_relation(
-            source_concept="water_body",
-            relation="visually_associated_with",
-            target_concept="building",
-            confidence=None,
-            provenance="query_text",
-            status="uncertain",
-        )
-        if rel_obj is not None:
-            constraints.append(rel_obj)
-    if not has_flood and has_water and has_road:
-        rel_obj = canonicalize_relation(
-            source_concept="water_body",
-            relation="cooccurs_with",
-            target_concept="road",
-            confidence=None,
-            provenance="query_text",
-            status="uncertain",
-        )
-        if rel_obj is not None:
-            constraints.append(rel_obj)
-
-    if CLOUD_SHADOW_HINT_PATTERN.search(query_text):
-        rel_obj = canonicalize_relation(
-            source_concept="cloud",
-            relation="possible_confusion_with",
-            target_concept="shadow",
-            confidence=None,
-            provenance="query_text",
-            status="uncertain",
-        )
-        if rel_obj is not None:
-            constraints.append(rel_obj)
-    return dedupe_relations(constraints)
+    if re.search(flood_pattern, text) and re.search(building_pattern, text):
+        out.append(RelationEvidence("flood_water", "suspected_inundation", "building", confidence=0.8, provenance="query_hint"))
+    if re.search(flood_pattern, text) and re.search(road_pattern, text):
+        out.append(RelationEvidence("flood_water", "suspected_inundation", "road", confidence=0.72, provenance="query_hint"))
+    if not out and re.search(water_pattern, text) and re.search(building_pattern, text):
+        out.append(RelationEvidence("water_body", "visually_associated_with", "building", confidence=0.65, provenance="query_hint"))
+    return dedupe_relations(out)

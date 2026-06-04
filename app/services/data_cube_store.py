@@ -46,6 +46,7 @@ class LocalDataCubeStore:
         array_override: np.ndarray | None = None,
         source_uri_override: str | None = None,
         source_kind_override: str | None = None,
+        quality_masks: dict[str, np.ndarray] | None = None,
     ) -> dict[str, Any]:
         if array_override is None:
             array, source_uri, source_kind = self._load_patch_array(image_uri=image_uri, tensor_uri=tensor_uri)
@@ -97,6 +98,12 @@ class LocalDataCubeStore:
         patch_group.attrs["bbox"] = [float(v) for v in patch_bbox_original]
         patch_group.attrs["bbox_cube"] = [float(v) for v in patch_bbox_cube]
         patch_group.attrs["cube_crs"] = self.cube_crs
+        quality_mask_info = self._write_quality_masks(
+            patch_group=patch_group,
+            patch_id=patch_id,
+            quality_masks=quality_masks or {},
+            expected_shape=(height, width),
+        )
 
         return {
             "cube_uri": f"cube://patches/{patch_id}",
@@ -110,6 +117,7 @@ class LocalDataCubeStore:
             "crs": patch_crs,
             "bbox": [float(v) for v in patch_bbox_original],
             "bbox_cube": [float(v) for v in patch_bbox_cube],
+            "quality_masks": quality_mask_info,
         }
 
     def load_patch_array(
@@ -131,6 +139,7 @@ class LocalDataCubeStore:
         attrs = dict(patch_group.attrs)
         metadata = self._json_to_dict(attrs.get("metadata_json"))
         array_obj = patch_group["array"]
+        quality_masks = self._read_quality_mask_meta(patch_group, patch_id)
         return {
             "patch_id": patch_id,
             "cube_uri": f"cube://patches/{patch_id}",
@@ -146,6 +155,7 @@ class LocalDataCubeStore:
             "bbox": [float(v) for v in attrs.get("bbox", [])],
             "bbox_cube": [float(v) for v in attrs.get("bbox_cube", [])],
             "cube_crs": attrs.get("cube_crs", self.cube_crs),
+            "quality_masks": quality_masks,
             "metadata": metadata,
         }
 
@@ -190,6 +200,24 @@ class LocalDataCubeStore:
             "array_dtype": array_dtype,
             "array_nbytes": array_nbytes,
             "remaining_patches": len(list(patches.keys())),
+        }
+
+    def purge_all_patches(self) -> dict[str, Any]:
+        root = zarr.open_group(str(self.cube_store_path), mode="a")
+        patches = root.require_group("patches")
+        patch_ids = list(patches.keys())
+        array_nbytes = 0
+        for patch_id in patch_ids:
+            patch_group = patches[patch_id]
+            if "array" in patch_group:
+                array_obj = patch_group["array"]
+                array_nbytes += int(np.prod(array_obj.shape, dtype=np.int64)) * int(array_obj.dtype.itemsize)
+            del patches[patch_id]
+        root.attrs["time_axis_json"] = "[]"
+        return {
+            "patches_deleted": len(patch_ids),
+            "array_nbytes_deleted": int(array_nbytes),
+            "remaining_patches": 0,
         }
 
     def render_patch_preview_png(self, patch_id: str) -> bytes:
@@ -675,6 +703,72 @@ class LocalDataCubeStore:
     @staticmethod
     def _default_chunks(shape: tuple[int, ...]) -> tuple[int, ...]:
         return tuple(max(1, min(dim, 256)) for dim in shape)
+
+    def _write_quality_masks(
+        self,
+        patch_group: Any,
+        patch_id: str,
+        quality_masks: dict[str, np.ndarray],
+        expected_shape: tuple[int, int],
+    ) -> dict[str, dict[str, Any]]:
+        if "quality_masks" in patch_group:
+            del patch_group["quality_masks"]
+        mask_group = patch_group.create_group("quality_masks")
+        written: dict[str, dict[str, Any]] = {}
+        for raw_name, raw_mask in quality_masks.items():
+            name = self._safe_quality_mask_name(raw_name)
+            if not name:
+                continue
+            mask = np.asarray(raw_mask)
+            if mask.ndim == 3 and mask.shape[-1] == 1:
+                mask = mask[..., 0]
+            if mask.ndim != 2:
+                raise RuntimeError(f"Quality mask '{name}' must be 2D, got shape {mask.shape}.")
+            if tuple(mask.shape) != expected_shape:
+                raise RuntimeError(
+                    f"Quality mask '{name}' shape {mask.shape} does not match patch shape {expected_shape}."
+                )
+            mask = (mask > 0).astype(np.uint8)
+            mask_group.create_array(
+                name,
+                data=mask,
+                chunks=self._default_chunks(mask.shape),
+                overwrite=True,
+            )
+            mask_group[name].attrs["mask_name"] = name
+            mask_group[name].attrs["stored_at"] = _utc_now_iso()
+            mask_group[name].attrs["value_semantics"] = "1=masked_invalid_or_cloud, 0=valid_candidate_pixel"
+            written[name] = {
+                "cube_uri": f"cube://patches/{patch_id}/quality_masks/{name}",
+                "shape": [int(mask.shape[0]), int(mask.shape[1])],
+                "dtype": str(mask.dtype),
+                "masked_pixels": int(np.count_nonzero(mask)),
+                "masked_ratio": float(np.count_nonzero(mask) / mask.size) if mask.size else 0.0,
+            }
+        return written
+
+    @staticmethod
+    def _safe_quality_mask_name(value: str) -> str:
+        name = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(value).strip().lower())
+        return name.strip("_")
+
+    @staticmethod
+    def _read_quality_mask_meta(patch_group: Any, patch_id: str) -> dict[str, dict[str, Any]]:
+        if "quality_masks" not in patch_group:
+            return {}
+        mask_group = patch_group["quality_masks"]
+        info: dict[str, dict[str, Any]] = {}
+        for name in mask_group.keys():
+            mask_obj = mask_group[name]
+            mask_arr = np.asarray(mask_obj)
+            info[str(name)] = {
+                "cube_uri": f"cube://patches/{patch_id}/quality_masks/{name}",
+                "shape": [int(dim) for dim in mask_obj.shape],
+                "dtype": str(mask_obj.dtype),
+                "masked_pixels": int(np.count_nonzero(mask_arr)),
+                "masked_ratio": float(np.count_nonzero(mask_arr) / mask_arr.size) if mask_arr.size else 0.0,
+            }
+        return info
 
     @staticmethod
     def _json_to_dict(value: Any) -> dict[str, Any]:

@@ -12,8 +12,16 @@ from app.domain import TaskRecord
 
 TASK_STATUS_PENDING = "pending"
 TASK_STATUS_RUNNING = "running"
+TASK_STATUS_CANCELING = "canceling"
+TASK_STATUS_CANCELED = "canceled"
 TASK_STATUS_COMPLETED = "completed"
 TASK_STATUS_FAILED = "failed"
+
+TASK_TERMINAL_STATUSES = {
+    TASK_STATUS_COMPLETED,
+    TASK_STATUS_FAILED,
+    TASK_STATUS_CANCELED,
+}
 
 
 def utc_now_iso() -> str:
@@ -48,6 +56,8 @@ class TaskStore:
                     error TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     max_attempts INTEGER NOT NULL DEFAULT 3,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    cancel_reason TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -65,7 +75,22 @@ class TaskStore:
                 );
                 """
             )
+            self._ensure_column(conn, "tasks", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "tasks", "cancel_reason", "TEXT")
             conn.commit()
+
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection,
+        table_name: str,
+        column_name: str,
+        ddl: str,
+    ) -> None:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        existing = {row[1] for row in rows}
+        if column_name in existing:
+            return
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {ddl}")
 
     def create_task(
         self,
@@ -79,8 +104,8 @@ class TaskStore:
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    task_id, task_type, status, payload_json, max_attempts, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    task_id, task_type, status, payload_json, max_attempts, cancel_requested, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -88,6 +113,7 @@ class TaskStore:
                     TASK_STATUS_PENDING,
                     json.dumps(payload, ensure_ascii=False),
                     max_attempts,
+                    0,
                     now,
                     now,
                 ),
@@ -148,31 +174,163 @@ class TaskStore:
 
         return self.get_task(row["task_id"])
 
-    def mark_completed(self, task_id: str, result: dict[str, Any]) -> None:
+    def request_cancel(self, task_id: str, reason: str | None = None) -> TaskRecord | None:
         now = utc_now_iso()
+        cancel_reason = reason or "Task canceled by user."
         with self._conn() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+
+            status = str(row["status"])
+            if status in TASK_TERMINAL_STATUSES:
+                conn.commit()
+                return self.get_task(task_id)
+
+            if status == TASK_STATUS_PENDING:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, cancel_requested = 1, cancel_reason = ?, error = ?, updated_at = ?
+                    WHERE task_id = ? AND status = ?
+                    """,
+                    (
+                        TASK_STATUS_CANCELED,
+                        cancel_reason,
+                        cancel_reason,
+                        now,
+                        task_id,
+                        TASK_STATUS_PENDING,
+                    ),
+                )
+            elif status == TASK_STATUS_RUNNING:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, cancel_requested = 1, cancel_reason = ?, error = ?, updated_at = ?
+                    WHERE task_id = ? AND status = ?
+                    """,
+                    (
+                        TASK_STATUS_CANCELING,
+                        cancel_reason,
+                        cancel_reason,
+                        now,
+                        task_id,
+                        TASK_STATUS_RUNNING,
+                    ),
+                )
+            elif status == TASK_STATUS_CANCELING:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET cancel_requested = 1,
+                        cancel_reason = COALESCE(cancel_reason, ?),
+                        error = COALESCE(error, ?),
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (cancel_reason, cancel_reason, now, task_id),
+                )
+            conn.commit()
+        return self.get_task(task_id)
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT status, cancel_requested FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if row is None:
+            return True
+        status = str(row["status"])
+        if status in {TASK_STATUS_CANCELING, TASK_STATUS_CANCELED}:
+            return True
+        return bool(int(row["cancel_requested"] or 0))
+
+    def mark_canceled(self, task_id: str, reason: str | None = None) -> bool:
+        now = utc_now_iso()
+        cancel_reason = reason or "Task canceled by user."
+        with self._conn() as conn:
+            cursor = conn.execute(
                 """
                 UPDATE tasks
-                SET status = ?, result_json = ?, error = NULL, updated_at = ?
+                SET status = ?,
+                    cancel_requested = 1,
+                    cancel_reason = COALESCE(cancel_reason, ?),
+                    error = COALESCE(error, ?),
+                    updated_at = ?
                 WHERE task_id = ?
+                  AND status IN (?, ?, ?)
+                """,
+                (
+                    TASK_STATUS_CANCELED,
+                    cancel_reason,
+                    cancel_reason,
+                    now,
+                    task_id,
+                    TASK_STATUS_PENDING,
+                    TASK_STATUS_RUNNING,
+                    TASK_STATUS_CANCELING,
+                ),
+            )
+            conn.commit()
+            if int(cursor.rowcount or 0) > 0:
+                return True
+            row = conn.execute(
+                "SELECT status FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return bool(row and row["status"] == TASK_STATUS_CANCELED)
+
+    def mark_completed(self, task_id: str, result: dict[str, Any]) -> bool:
+        now = utc_now_iso()
+        with self._conn() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, result_json = ?, error = NULL, updated_at = ?, cancel_requested = 0
+                WHERE task_id = ? AND status = ?
                 """,
                 (
                     TASK_STATUS_COMPLETED,
                     json.dumps(result, ensure_ascii=False),
                     now,
                     task_id,
+                    TASK_STATUS_RUNNING,
                 ),
             )
             conn.commit()
+            return int(cursor.rowcount or 0) > 0
 
     def mark_retry(self, task_id: str, error: str) -> None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT attempts, max_attempts FROM tasks WHERE task_id = ?",
+                "SELECT status, attempts, max_attempts, cancel_requested, cancel_reason FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if not row:
+                return
+
+            status = str(row["status"])
+            cancel_requested = bool(int(row["cancel_requested"] or 0))
+            if status in TASK_TERMINAL_STATUSES:
+                return
+            if status == TASK_STATUS_CANCELING or cancel_requested:
+                cancel_reason = str(row["cancel_reason"] or "Task canceled by user.")
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, error = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (TASK_STATUS_CANCELED, cancel_reason, utc_now_iso(), task_id),
+                )
+                conn.commit()
                 return
 
             attempts = int(row["attempts"]) + 1
@@ -201,10 +359,28 @@ class TaskStore:
     def mark_failed(self, task_id: str, error: str) -> None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT attempts FROM tasks WHERE task_id = ?",
+                "SELECT status, attempts, cancel_requested, cancel_reason FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-            attempts = int(row["attempts"]) + 1 if row else 1
+            if not row:
+                return
+            status = str(row["status"])
+            if status in TASK_TERMINAL_STATUSES:
+                return
+            if status == TASK_STATUS_CANCELING or bool(int(row["cancel_requested"] or 0)):
+                cancel_reason = str(row["cancel_reason"] or "Task canceled by user.")
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, error = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (TASK_STATUS_CANCELED, cancel_reason, utc_now_iso(), task_id),
+                )
+                conn.commit()
+                return
+
+            attempts = int(row["attempts"]) + 1
             conn.execute(
                 """
                 UPDATE tasks
@@ -246,6 +422,61 @@ class TaskStore:
             )
             conn.commit()
 
+    def get_patch_mapping_count(self) -> int:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM patch_mapping",
+            ).fetchone()
+        if row is None:
+            return 0
+        return int(row["cnt"] or 0)
+
+    def get_latest_patch_mapping(self) -> dict[str, str] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT patch_id, updated_at
+                FROM patch_mapping
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+            ).fetchone()
+        if row is None:
+            return None
+        patch_id = str(row["patch_id"] or "")
+        updated_at = str(row["updated_at"] or "")
+        if not patch_id:
+            return None
+        return {
+            "patch_id": patch_id,
+            "updated_at": updated_at,
+        }
+
+    def update_task_progress(
+        self,
+        task_id: str,
+        progress_payload: dict[str, Any],
+    ) -> bool:
+        now = utc_now_iso()
+        with self._conn() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE tasks
+                SET result_json = ?, updated_at = ?
+                WHERE task_id = ?
+                  AND status IN (?, ?)
+                """,
+                (
+                    json.dumps(progress_payload, ensure_ascii=False),
+                    now,
+                    task_id,
+                    TASK_STATUS_RUNNING,
+                    TASK_STATUS_CANCELING,
+                ),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0) > 0
+
     def delete_patch_mapping(self, patch_id: str) -> dict[str, Any]:
         with self._conn() as conn:
             cursor = conn.execute(
@@ -258,6 +489,31 @@ class TaskStore:
             "patch_id": patch_id,
             "mapping_deleted": deleted_rows > 0,
             "deleted_rows": deleted_rows,
+        }
+
+    def purge_runtime_state(self, delete_tasks: bool = True) -> dict[str, Any]:
+        with self._conn() as conn:
+            tasks_before_row = conn.execute("SELECT count(*) AS cnt FROM tasks").fetchone()
+            mappings_before_row = conn.execute("SELECT count(*) AS cnt FROM patch_mapping").fetchone()
+            tasks_before = int(tasks_before_row["cnt"]) if tasks_before_row is not None else 0
+            mappings_before = int(mappings_before_row["cnt"]) if mappings_before_row is not None else 0
+
+            if delete_tasks:
+                conn.execute("DELETE FROM tasks")
+            conn.execute("DELETE FROM patch_mapping")
+            conn.commit()
+
+            tasks_after_row = conn.execute("SELECT count(*) AS cnt FROM tasks").fetchone()
+            mappings_after_row = conn.execute("SELECT count(*) AS cnt FROM patch_mapping").fetchone()
+            tasks_after = int(tasks_after_row["cnt"]) if tasks_after_row is not None else 0
+            mappings_after = int(mappings_after_row["cnt"]) if mappings_after_row is not None else 0
+
+        return {
+            "delete_tasks": bool(delete_tasks),
+            "tasks_deleted": max(0, tasks_before - tasks_after),
+            "tasks_remaining": tasks_after,
+            "patch_mappings_deleted": max(0, mappings_before - mappings_after),
+            "patch_mappings_remaining": mappings_after,
         }
 
     def _row_to_task(self, row: sqlite3.Row) -> TaskRecord:

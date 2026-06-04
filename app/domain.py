@@ -5,6 +5,10 @@ from datetime import datetime
 from typing import Any
 
 
+class TaskCancelledError(RuntimeError):
+    """Raised when a running async task was canceled by user request."""
+
+
 @dataclass
 class TaskRecord:
     task_id: str
@@ -64,6 +68,12 @@ class SemanticEvidence:
     concept_type: str | None = None
     concept_negative: bool | None = None
     concept_embedding: list[float] | None = None
+    evidence_type: str | None = None
+    probe_score: float | None = None
+    probe_model_version: str | None = None
+    mllm_raw_status: str | None = None
+    mllm_raw_confidence: float | None = None
+    mllm_presence_score: float | None = None
 
 
 @dataclass

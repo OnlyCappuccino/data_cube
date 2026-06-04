@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any, Protocol
 
 import httpx
@@ -11,6 +12,7 @@ from app.services.stub_models import (
     clip_embed_image,
     clip_embed_text,
     decompose_task_heuristic,
+    extract_open_semantic_terms_heuristic,
     extract_semantic_evidence_heuristic,
 )
 
@@ -28,6 +30,13 @@ class ModelGateway(Protocol):
         metadata: dict[str, Any],
         candidate_concepts: list[str],
     ) -> tuple[list[SemanticEvidence], list[RelationEvidence], list[str]]: ...
+
+    def extract_open_semantic_terms(
+        self,
+        image_uri: str,
+        metadata: dict[str, Any],
+        max_terms: int,
+    ) -> list[dict[str, Any]]: ...
 
     def embed_image(self, image_uri: str) -> list[float]: ...
 
@@ -85,6 +94,20 @@ def _parse_semantic_evidence(payload: Any) -> list[SemanticEvidence]:
                 ),
                 concept_type=str(item.get("concept_type")) if item.get("concept_type") is not None else None,
                 concept_negative=bool(item.get("concept_negative")) if item.get("concept_negative") is not None else None,
+                evidence_type=str(item.get("evidence_type")) if item.get("evidence_type") is not None else None,
+                probe_score=float(item["probe_score"]) if isinstance(item.get("probe_score"), (int, float)) else None,
+                probe_model_version=str(item.get("probe_model_version")) if item.get("probe_model_version") is not None else None,
+                mllm_raw_status=str(item.get("mllm_raw_status")) if item.get("mllm_raw_status") is not None else None,
+                mllm_raw_confidence=(
+                    float(item["mllm_raw_confidence"])
+                    if isinstance(item.get("mllm_raw_confidence"), (int, float))
+                    else None
+                ),
+                mllm_presence_score=(
+                    float(item["mllm_presence_score"])
+                    if isinstance(item.get("mllm_presence_score"), (int, float))
+                    else None
+                ),
             )
         )
     return out
@@ -137,18 +160,44 @@ def _parse_relation_evidence(payload: Any) -> list[RelationEvidence]:
 class HttpModelGatewayClient:
     base_url: str
     timeout_seconds: float = 300.0
+    max_attempts: int = 5
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url.rstrip('/')}{path}"
-        try:
-            resp = httpx.post(url, json=payload, timeout=self.timeout_seconds)
-        except httpx.HTTPError as exc:
-            raise RetryableModelError(f"Model gateway request failed: {exc}") from exc
-        if resp.status_code >= 500:
-            raise RetryableModelError(f"Model gateway temporary error: {resp.status_code}")
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Model gateway request rejected: {resp.status_code} {resp.text}")
-        return resp.json()
+        last_error: Exception | None = None
+        for attempt in range(1, max(1, self.max_attempts) + 1):
+            try:
+                resp = httpx.post(url, json=payload, timeout=self.timeout_seconds)
+            except httpx.HTTPError as exc:
+                last_error = exc
+                if attempt >= self.max_attempts:
+                    raise RetryableModelError(f"Model gateway request failed: {exc}") from exc
+                time.sleep(min(30.0, 2.0 * attempt))
+                continue
+            if resp.status_code >= 500:
+                detail = ""
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict):
+                        detail_raw = body.get("detail")
+                        detail = str(detail_raw) if detail_raw is not None else ""
+                except Exception:
+                    detail = resp.text
+                detail = detail.strip()
+                if len(detail) > 280:
+                    detail = detail[:280] + "..."
+                msg = f"Model gateway temporary error: {resp.status_code}"
+                if detail:
+                    msg = f"{msg} ({detail})"
+                last_error = RetryableModelError(msg)
+                if attempt >= self.max_attempts:
+                    raise last_error
+                time.sleep(min(30.0, 2.0 * attempt))
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Model gateway request rejected: {resp.status_code} {resp.text}")
+            return resp.json()
+        raise RetryableModelError(f"Model gateway request failed after retries: {last_error}")
 
     def decompose_task(self, text: str) -> TaskSpec:
         payload = self._post("/internal/decompose_task", {"text": text})
@@ -197,6 +246,21 @@ class HttpModelGatewayClient:
             raise RuntimeError("Model gateway returned invalid image embedding.")
         return [float(x) for x in vector]
 
+    def extract_open_semantic_terms(
+        self,
+        image_uri: str,
+        metadata: dict[str, Any],
+        max_terms: int,
+    ) -> list[dict[str, Any]]:
+        payload = self._post(
+            "/internal/extract_open_semantic_terms",
+            {"image_uri": image_uri, "metadata": metadata, "max_terms": max_terms},
+        )
+        terms = payload.get("terms", [])
+        if not isinstance(terms, list):
+            return []
+        return [item for item in terms if isinstance(item, dict)]
+
     def embed_text(self, text: str) -> list[float]:
         payload = self._post("/internal/embed_text", {"text": text})
         vector = payload.get("embedding", [])
@@ -219,6 +283,18 @@ class LocalModelGatewayClient:
             image_uri=image_uri,
             metadata=metadata,
             candidate_concepts=candidate_concepts,
+        )
+
+    def extract_open_semantic_terms(
+        self,
+        image_uri: str,
+        metadata: dict[str, Any],
+        max_terms: int,
+    ) -> list[dict[str, Any]]:
+        return extract_open_semantic_terms_heuristic(
+            image_uri=image_uri,
+            metadata=metadata,
+            max_terms=max_terms,
         )
 
     def embed_image(self, image_uri: str) -> list[float]:

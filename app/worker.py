@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from app.config import get_settings
 from app.db.task_store import TaskStore
 from app.graph.factory import create_graph_repository
@@ -9,13 +11,22 @@ from app.services.ingest_service import IngestService
 from app.services.ingest_pipeline import IngestPipelineOptions, IngestPipelineProcessor
 from app.services.model_gateway_client import HttpModelGatewayClient, LocalModelGatewayClient
 from app.services.ontology import load_ontology
+from app.services.open_recognition_service import OpenRecognitionService
 from app.services.query_service import QueryService
 from app.services.semantic_evidence_builder import SemanticEvidenceBuilder
+from app.services.concept_probe import load_probe_bank
+from app.services.multilabel_cnn_probe import load_multilabel_cnn_probe
 from app.services.stac_index import StacCatalogIndex
 from app.services.worker_runner import WorkerRunner
 
+logger = logging.getLogger(__name__)
+
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+    )
     settings = get_settings()
     task_store = TaskStore(settings.task_db_path)
     graph_repository = create_graph_repository(settings)
@@ -35,6 +46,7 @@ def main() -> None:
             profile=settings.ingest_pipeline_profile,
             strict_geospatial_inputs=settings.ingest_strict_geospatial_inputs,
             require_cloud_mask=settings.ingest_require_cloud_mask,
+            allow_cloud_mask_fallback=settings.ingest_allow_cloud_mask_fallback,
             enable_ard=settings.ingest_enable_ard,
             reflectance_scale=settings.ingest_reflectance_scale,
             enable_cloud_mask=settings.ingest_enable_cloud_mask,
@@ -50,6 +62,34 @@ def main() -> None:
     )
     stac_index = StacCatalogIndex(settings.stac_catalog_path)
     ontology = load_ontology(settings.ontology_path)
+    probe_bank = load_probe_bank(settings.concept_probe_model_path) if settings.concept_probe_enabled else None
+    if settings.concept_probe_enabled and probe_bank is None:
+        logger.warning("concept probe enabled but model was not loaded: path=%s", settings.concept_probe_model_path)
+
+    cnn_probe_bank = (
+        load_multilabel_cnn_probe(
+            settings.multilabel_cnn_model_path,
+            device=settings.multilabel_cnn_device,
+            enabled_concepts=ontology.probe_label_columns.keys(),
+        )
+        if settings.multilabel_cnn_enabled
+        else None
+    )
+    if settings.multilabel_cnn_enabled and cnn_probe_bank is None:
+        logger.warning("multilabel CNN probe enabled but model was not loaded: path=%s", settings.multilabel_cnn_model_path)
+    elif cnn_probe_bank is not None:
+        logger.info(
+            "multilabel CNN probe loaded: path=%s concepts=%s",
+            settings.multilabel_cnn_model_path,
+            ",".join(sorted(cnn_probe_bank.available_concepts())),
+        )
+    logger.info(
+        "evidence builder config: mllm=%s clip=%s candidate_top_m=%s model_gateway=%s",
+        settings.mllm_evidence_enabled,
+        settings.clip_evidence_enabled,
+        settings.evidence_candidate_top_m,
+        settings.model_gateway_url,
+    )
     evidence_builder = SemanticEvidenceBuilder(
         ontology=ontology,
         model_gateway=model_gateway,
@@ -59,6 +99,11 @@ def main() -> None:
         relation_accept_threshold=settings.relation_accept_threshold,
         relation_uncertain_threshold=settings.relation_uncertain_threshold,
         relation_strong_threshold=settings.relation_strong_threshold,
+        use_label_metadata_for_evidence=settings.use_label_metadata_for_evidence,
+        concept_probe_bank=probe_bank,
+        multilabel_cnn_probe_bank=cnn_probe_bank,
+        enable_mllm_evidence=settings.mllm_evidence_enabled,
+        enable_clip_evidence=settings.clip_evidence_enabled,
     )
 
     ingest_service = IngestService(
@@ -70,6 +115,8 @@ def main() -> None:
         cube_store=cube_store,
         preprocessor=ingest_pipeline,
         stac_index=stac_index,
+        model_concurrency=settings.ingest_model_concurrency,
+        use_label_metadata_for_evidence=settings.use_label_metadata_for_evidence,
     )
     query_service = QueryService(
         graph_repository=graph_repository,
@@ -91,12 +138,22 @@ def main() -> None:
         task_store=task_store,
         stac_index=stac_index,
     )
+    open_recognition_service = OpenRecognitionService(
+        model_gateway=model_gateway,
+        data_root=settings.data_root,
+        mllm_weight=settings.open_recognition_mllm_weight,
+        clip_weight=settings.open_recognition_clip_weight,
+        present_threshold=settings.open_recognition_present_threshold,
+        uncertain_threshold=settings.open_recognition_uncertain_threshold,
+        default_max_terms=settings.open_recognition_max_terms,
+    )
 
     runner = WorkerRunner(
         task_store=task_store,
         ingest_service=ingest_service,
         query_service=query_service,
         delete_service=delete_service,
+        open_recognition_service=open_recognition_service,
         poll_interval_seconds=settings.task_poll_interval_seconds,
     )
     try:

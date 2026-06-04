@@ -3,3 +3,13 @@ __pycache__
 .venv
 runtime
 *.pyc
+.git
+.vscode
+.pytest_tmp
+data
+patches
+tests
+semantic_data_cube.egg-info
+*.zip
+*.npy
+*.zarr

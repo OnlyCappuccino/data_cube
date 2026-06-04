@@ -39,6 +39,7 @@ class IngestPipelineOptions:
     profile: str = "compatible"
     strict_geospatial_inputs: bool = True
     require_cloud_mask: bool = True
+    allow_cloud_mask_fallback: bool = True
     enable_ard: bool = True
     reflectance_scale: float = 10000.0
     enable_cloud_mask: bool = True
@@ -60,6 +61,7 @@ class PipelineResult:
     source_uri: str
     source_kind: str
     report: dict[str, Any]
+    quality_masks: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 class IngestPipelineProcessor:
@@ -110,21 +112,26 @@ class IngestPipelineProcessor:
 
         stage_report: dict[str, Any] = {}
         out_metadata = dict(metadata)
+        quality_masks: dict[str, np.ndarray] = {}
 
         arr, ard_report = self._run_ard_stage(arr)
         stage_report["ard"] = ard_report
 
-        arr, cloud_report = self._run_cloud_stage_fallback(arr)
+        arr, cloud_mask, cloud_report = self._run_cloud_stage_fallback_with_mask(arr)
         stage_report["cloud_mask"] = cloud_report
+        if cloud_mask is not None:
+            quality_masks["cloud_mask"] = cloud_mask
 
         arr, grid_report, out_metadata = self._run_gridding_stage_fallback(arr, out_metadata)
+        quality_masks = self._resize_quality_masks_to_array(quality_masks, arr)
         stage_report["gridding"] = grid_report
 
         format_report = {
-            "output_layout": "HWC",
-            "target_store": "zarr",
-            "stac_index_ready": True,
-        }
+                "output_layout": "HWC",
+                "target_store": "zarr",
+                "stac_index_ready": True,
+                "quality_masks": sorted(quality_masks),
+            }
         stage_report["format_index"] = format_report
 
         out_metadata["_ingest_pipeline"] = stage_report
@@ -134,6 +141,7 @@ class IngestPipelineProcessor:
             source_uri=source_uri,
             source_kind=source_kind,
             report=stage_report,
+            quality_masks=quality_masks,
         )
 
     def _process_geospatial_source(
@@ -162,12 +170,35 @@ class IngestPipelineProcessor:
                 target_shape=arr.shape[:2],
                 data_root=data_root,
             )
-            arr, cloud_report = self._apply_cloud_mask(arr=arr, cloud_mask=cloud_mask, cloud_source=cloud_source)
+            quality_masks: dict[str, np.ndarray] = {}
+            if cloud_mask is None and self.options.allow_cloud_mask_fallback and self.options.enable_cloud_mask:
+                arr, derived_cloud_mask, cloud_report = self._run_cloud_stage_fallback_with_mask(arr)
+                cloud_report.update(
+                    {
+                        "fallback_reason": "missing_cloud_mask_uri_or_scl_uri",
+                        "explicit_mask_required": bool(
+                            self.options.require_cloud_mask and self._is_strict_production()
+                        ),
+                        "explicit_mask_source": cloud_source,
+                        "production_fallback": bool(self._is_strict_production()),
+                    }
+                )
+                if derived_cloud_mask is not None:
+                    quality_masks["cloud_mask"] = derived_cloud_mask
+            else:
+                arr, cloud_report = self._apply_cloud_mask(
+                    arr=arr,
+                    cloud_mask=cloud_mask,
+                    cloud_source=cloud_source,
+                )
+                if cloud_mask is not None:
+                    quality_masks["cloud_mask"] = cloud_mask.astype(np.uint8, copy=False)
 
-            arr, grid_report, out_metadata = self._reproject_and_grid(
+            arr, grid_report, out_metadata, quality_masks = self._reproject_and_grid(
                 arr=arr,
                 src=src,
                 metadata=metadata,
+                quality_masks=quality_masks,
             )
 
         report = {
@@ -178,6 +209,7 @@ class IngestPipelineProcessor:
                 "output_layout": "HWC",
                 "target_store": "zarr",
                 "stac_index_ready": True,
+                "quality_masks": sorted(quality_masks),
             },
         }
         out_metadata["_ingest_pipeline"] = report
@@ -187,6 +219,7 @@ class IngestPipelineProcessor:
             source_uri=str(source_path),
             source_kind="geospatial_raster",
             report=report,
+            quality_masks=quality_masks,
         )
 
     def _run_ard_stage(self, arr: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
@@ -207,6 +240,13 @@ class IngestPipelineProcessor:
         return out.astype(np.float32, copy=False), report
 
     def _run_cloud_stage_fallback(self, arr: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+        out, _, report = self._run_cloud_stage_fallback_with_mask(arr)
+        return out, report
+
+    def _run_cloud_stage_fallback_with_mask(
+        self,
+        arr: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
         if self.options.enable_cloud_mask and arr.shape[2] >= 3:
             rgb = arr[..., :3]
             brightness = np.mean(rgb, axis=2)
@@ -223,14 +263,20 @@ class IngestPipelineProcessor:
             report = {
                 "method": "fallback-fmask-like",
                 "source": "heuristic_rgb",
+                "asset_role": "derived_cloud_mask",
+                "derived": True,
                 "masked_pixels": masked_pixels,
                 "masked_ratio": float(masked_pixels / mask.size),
             }
-            return out.astype(np.float32, copy=False), report
+            return out.astype(np.float32, copy=False), mask.astype(np.uint8), report
 
         if self.options.require_cloud_mask and self._is_strict_production():
             raise RuntimeError("Cloud mask is required in production mode but no cloud mask source was provided.")
-        return arr.astype(np.float32, copy=False), {"method": "disabled", "source": "none", "masked_pixels": 0}
+        return (
+            arr.astype(np.float32, copy=False),
+            None,
+            {"method": "disabled", "source": "none", "masked_pixels": 0},
+        )
 
     def _load_cloud_mask(
         self,
@@ -329,7 +375,8 @@ class IngestPipelineProcessor:
         arr: np.ndarray,
         src,
         metadata: dict[str, Any],
-    ) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
+        quality_masks: dict[str, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any], dict[str, Any], dict[str, np.ndarray]]:
         if rasterio is None:
             raise RuntimeError("rasterio is required for gridding.")
         if src.crs is None or src.transform is None:
@@ -377,6 +424,26 @@ class IngestPipelineProcessor:
                 resampling=resampling,
             )
 
+        reprojected_quality_masks: dict[str, np.ndarray] = {}
+        if quality_masks:
+            for name, mask in quality_masks.items():
+                mask_arr = np.asarray(mask)
+                if mask_arr.ndim == 3 and mask_arr.shape[-1] == 1:
+                    mask_arr = mask_arr[..., 0]
+                if mask_arr.shape != (src_height, src_width):
+                    continue
+                dst_mask = np.zeros((dst_height, dst_width), dtype=np.uint8)
+                reproject(
+                    source=mask_arr.astype(np.uint8, copy=False),
+                    destination=dst_mask,
+                    src_transform=src_transform,
+                    src_crs=src_crs,
+                    dst_transform=dst_transform,
+                    dst_crs=dst_crs,
+                    resampling=Resampling.nearest,
+                )
+                reprojected_quality_masks[name] = (dst_mask > 0).astype(np.uint8)
+
         left, bottom, right, top = array_bounds(dst_height, dst_width, dst_transform)
         bbox = [float(left), float(bottom), float(right), float(top)]
 
@@ -399,8 +466,9 @@ class IngestPipelineProcessor:
             "time_bucket": self.options.time_bucket,
             "input_timestamp": timestamp_before,
             "output_timestamp": timestamp_after,
+            "quality_masks_reprojected": sorted(reprojected_quality_masks),
         }
-        return dst.astype(np.float32, copy=False), report, out_metadata
+        return dst.astype(np.float32, copy=False), report, out_metadata, reprojected_quality_masks
 
     def _run_gridding_stage_fallback(
         self,
@@ -503,6 +571,26 @@ class IngestPipelineProcessor:
         y_idx = np.clip((np.arange(out_h) * in_h / out_h).astype(np.int64), 0, in_h - 1)
         x_idx = np.clip((np.arange(out_w) * in_w / out_w).astype(np.int64), 0, in_w - 1)
         return arr[y_idx][:, x_idx]
+
+    def _resize_quality_masks_to_array(
+        self,
+        quality_masks: dict[str, np.ndarray],
+        arr: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        if not quality_masks:
+            return {}
+        out_h, out_w = arr.shape[:2]
+        resized: dict[str, np.ndarray] = {}
+        for name, mask in quality_masks.items():
+            mask_arr = np.asarray(mask)
+            if mask_arr.ndim == 3 and mask_arr.shape[-1] == 1:
+                mask_arr = mask_arr[..., 0]
+            if mask_arr.ndim != 2:
+                continue
+            if mask_arr.shape != (out_h, out_w):
+                mask_arr = self._resize_nearest(mask_arr[..., None], out_h, out_w)[..., 0]
+            resized[name] = (mask_arr > 0).astype(np.uint8)
+        return resized
 
     @staticmethod
     def _resolve_source_path(image_uri: str, tensor_uri: str | None, data_root: Path) -> Path | None:

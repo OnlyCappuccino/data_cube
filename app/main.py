@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +17,8 @@ from app.graph.factory import create_graph_repository
 from app.schemas import (
     DeleteCreateRequest,
     IngestCreateRequest,
+    OpenRecognitionCreateRequest,
+    PurgeAllRequest,
     QueryCreateRequest,
     TaskAcceptedResponse,
     TaskStatusResponse,
@@ -24,7 +28,7 @@ from app.services.delete_service import DeleteService
 from app.services.stac_index import StacCatalogIndex
 
 
-def _to_status_response(task) -> TaskStatusResponse:
+def _to_status_response(task, progress: dict[str, Any] | None = None) -> TaskStatusResponse:
     return TaskStatusResponse(
         task_id=task.task_id,
         task_type=task.task_type,
@@ -33,9 +37,157 @@ def _to_status_response(task) -> TaskStatusResponse:
         max_attempts=task.max_attempts,
         error=task.error,
         result=task.result,
+        progress=progress,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
+
+
+def _resolve_manifest_path(manifest_path: str, data_root: Path) -> Path | None:
+    normalized = manifest_path.replace("\\", "/").strip()
+    if not normalized:
+        return None
+
+    candidates: list[Path] = []
+    path_obj = Path(manifest_path)
+    if path_obj.is_absolute():
+        candidates.append(path_obj)
+    if normalized.startswith("/data/"):
+        relative = normalized.removeprefix("/data/").lstrip("/")
+        candidates.append(data_root / relative)
+    else:
+        candidates.append(data_root / normalized.lstrip("/"))
+        candidates.append(Path(normalized))
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _try_count_manifest_samples(manifest_path: str, data_root: Path) -> int | None:
+    resolved = _resolve_manifest_path(manifest_path, data_root)
+    if resolved is None:
+        return None
+    try:
+        content = json.loads(resolved.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    samples = content.get("samples")
+    if not isinstance(samples, list):
+        return None
+    return len(samples)
+
+
+def _to_non_negative_int(value: Any) -> int | None:
+    if not isinstance(value, (int, float)):
+        return None
+    number = int(value)
+    if number < 0:
+        return None
+    return number
+
+
+def _build_ingest_progress(task, task_store: TaskStore, data_root: Path) -> dict[str, Any] | None:
+    if task.task_type != "ingest":
+        return None
+
+    result = task.result if isinstance(task.result, dict) else {}
+    payload = task.payload if isinstance(task.payload, dict) else {}
+
+    total_count = _to_non_negative_int(result.get("total_count"))
+    if total_count is None:
+        total_count = _to_non_negative_int(payload.get("expected_total_count"))
+
+    processed_count = _to_non_negative_int(result.get("processed_count"))
+    success_count = _to_non_negative_int(result.get("success_count")) or 0
+    failure_count = _to_non_negative_int(result.get("failure_count")) or 0
+    if processed_count is None and (success_count > 0 or failure_count > 0):
+        processed_count = success_count + failure_count
+
+    if processed_count is None:
+        start_patch_mapping_count = _to_non_negative_int(payload.get("start_patch_mapping_count")) or 0
+        current_patch_mapping_count = task_store.get_patch_mapping_count()
+        processed_count = max(0, current_patch_mapping_count - start_patch_mapping_count)
+
+    if total_count is None:
+        manifest_path = payload.get("manifest_path")
+        if isinstance(manifest_path, str) and manifest_path:
+            total_count = _try_count_manifest_samples(manifest_path, data_root)
+
+    if task.status in {"completed", "failed", "canceled"} and total_count is None:
+        total_count = processed_count
+
+    current_patch_id = result.get("current_patch_id") if isinstance(result.get("current_patch_id"), str) else None
+    if not current_patch_id:
+        latest_mapping = task_store.get_latest_patch_mapping()
+        if latest_mapping is not None:
+            current_patch_id = latest_mapping.get("patch_id")
+
+    progress_percent = None
+    if total_count is not None and total_count > 0:
+        progress_percent = round(min(100.0, (float(processed_count) / float(total_count)) * 100.0), 2)
+
+    now_utc = datetime.now(timezone.utc)
+    started_at = task.created_at.astimezone(timezone.utc)
+    elapsed_seconds = max(0.0, (now_utc - started_at).total_seconds())
+    throughput_per_hour = None
+    eta_seconds = None
+    if elapsed_seconds > 0 and processed_count > 0:
+        throughput_per_hour = round(float(processed_count) / elapsed_seconds * 3600.0, 2)
+        if total_count is not None and total_count > processed_count:
+            remaining = total_count - processed_count
+            eta_seconds = int(round(remaining / (float(processed_count) / elapsed_seconds)))
+
+    progress: dict[str, Any] = {
+        "processed_count": processed_count,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "current_patch_id": current_patch_id,
+        "elapsed_seconds": int(round(elapsed_seconds)),
+    }
+    if total_count is not None:
+        progress["total_count"] = total_count
+    if progress_percent is not None:
+        progress["progress_percent"] = progress_percent
+    if throughput_per_hour is not None:
+        progress["throughput_per_hour"] = throughput_per_hour
+    if eta_seconds is not None:
+        progress["eta_seconds"] = eta_seconds
+    if isinstance(result.get("last_error"), str) and result.get("last_error"):
+        progress["last_error"] = result["last_error"]
+    return progress
+
+
+def _build_open_recognition_progress(task) -> dict[str, Any] | None:
+    if task.task_type != "open_recognition":
+        return None
+    result = task.result if isinstance(task.result, dict) else {}
+    progress: dict[str, Any] = {}
+    for key in (
+        "manifest_path",
+        "total_count",
+        "processed_count",
+        "success_count",
+        "failure_count",
+        "current_patch_id",
+        "last_error",
+    ):
+        if key in result:
+            progress[key] = result[key]
+    total = _to_non_negative_int(progress.get("total_count"))
+    processed = _to_non_negative_int(progress.get("processed_count"))
+    if total is not None and total > 0 and processed is not None:
+        progress["progress_percent"] = round(min(100.0, float(processed) / float(total) * 100.0), 2)
+    return progress or None
+
+
+def _build_task_progress(task, task_store: TaskStore, data_root: Path) -> dict[str, Any] | None:
+    return _build_ingest_progress(task, task_store=task_store, data_root=data_root) or _build_open_recognition_progress(task)
 
 
 def _resolve_image_path(image_uri: str, data_root: Path) -> Path:
@@ -410,11 +562,28 @@ def create_app(
             delete_orphan_concepts=delete_orphan_concepts,
         )
 
+    @app.post("/v1/admin/purge-all")
+    def purge_all_data(req: PurgeAllRequest) -> dict[str, Any]:
+        service = _get_delete_service()
+        return service.purge_all(delete_task_history=bool(req.delete_task_history))
+
+    @app.get("/v1/admin/graph-summary")
+    def graph_summary() -> dict[str, Any]:
+        service = _get_delete_service()
+        return service.graph_summary()
+
     @app.post("/v1/ingest", response_model=TaskAcceptedResponse)
     def create_ingest_job(req: IngestCreateRequest) -> TaskAcceptedResponse:
+        ingest_payload: dict[str, Any] = {
+            "manifest_path": req.manifest_path,
+            "start_patch_mapping_count": task_store.get_patch_mapping_count(),
+        }
+        expected_total_count = _try_count_manifest_samples(req.manifest_path, data_root)
+        if expected_total_count is not None:
+            ingest_payload["expected_total_count"] = expected_total_count
         task = task_store.create_task(
             task_type="ingest",
-            payload={"manifest_path": req.manifest_path},
+            payload=ingest_payload,
             max_attempts=req.max_attempts or settings.default_max_attempts,
         )
         return TaskAcceptedResponse(task_id=task.task_id, status=task.status)
@@ -424,7 +593,10 @@ def create_app(
         task = task_store.get_task(job_id)
         if not task or task.task_type != "ingest":
             raise HTTPException(status_code=404, detail="Ingest job not found.")
-        return _to_status_response(task)
+        return _to_status_response(
+            task,
+            progress=_build_ingest_progress(task, task_store=task_store, data_root=data_root),
+        )
 
     @app.post("/v1/query", response_model=TaskAcceptedResponse)
     def create_query_job(req: QueryCreateRequest) -> TaskAcceptedResponse:
@@ -447,6 +619,30 @@ def create_app(
         response = _to_status_response(task)
         response.result = _augment_query_results_with_preview(response.result)
         return response
+
+    @app.post("/v1/open-recognition", response_model=TaskAcceptedResponse)
+    def create_open_recognition_job(req: OpenRecognitionCreateRequest) -> TaskAcceptedResponse:
+        payload: dict[str, Any] = {
+            "manifest_path": req.manifest_path,
+        }
+        if req.max_terms_per_image is not None:
+            payload["max_terms_per_image"] = req.max_terms_per_image
+        expected_total_count = _try_count_manifest_samples(req.manifest_path, data_root)
+        if expected_total_count is not None:
+            payload["expected_total_count"] = expected_total_count
+        task = task_store.create_task(
+            task_type="open_recognition",
+            payload=payload,
+            max_attempts=req.max_attempts or settings.default_max_attempts,
+        )
+        return TaskAcceptedResponse(task_id=task.task_id, status=task.status)
+
+    @app.get("/v1/open-recognition/{task_id}", response_model=TaskStatusResponse)
+    def get_open_recognition_job(task_id: str) -> TaskStatusResponse:
+        task = task_store.get_task(task_id)
+        if not task or task.task_type != "open_recognition":
+            raise HTTPException(status_code=404, detail="Open recognition task not found.")
+        return _to_status_response(task, progress=_build_open_recognition_progress(task))
 
     @app.post("/v1/delete", response_model=TaskAcceptedResponse)
     def create_delete_job(req: DeleteCreateRequest) -> TaskAcceptedResponse:
@@ -472,7 +668,23 @@ def create_app(
         task = task_store.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="Task not found.")
-        response = _to_status_response(task)
+        response = _to_status_response(
+            task,
+            progress=_build_task_progress(task, task_store=task_store, data_root=data_root),
+        )
+        if task.task_type == "query":
+            response.result = _augment_query_results_with_preview(response.result)
+        return response
+
+    @app.post("/v1/tasks/{task_id}/cancel", response_model=TaskStatusResponse)
+    def cancel_task(task_id: str) -> TaskStatusResponse:
+        task = task_store.request_cancel(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        response = _to_status_response(
+            task,
+            progress=_build_task_progress(task, task_store=task_store, data_root=data_root),
+        )
         if task.task_type == "query":
             response.result = _augment_query_results_with_preview(response.result)
         return response

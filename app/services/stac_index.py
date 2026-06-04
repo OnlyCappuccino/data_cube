@@ -61,6 +61,24 @@ class StacCatalogIndex:
                 "cube_patch": {"href": cube_uri, "type": "application/zarr"},
             },
         }
+        ingest_pipeline = metadata.get("_ingest_pipeline") if isinstance(metadata.get("_ingest_pipeline"), dict) else {}
+        cloud_report = ingest_pipeline.get("cloud_mask") if isinstance(ingest_pipeline.get("cloud_mask"), dict) else {}
+        if cloud_report:
+            item["properties"]["quality:cloud_mask_method"] = cloud_report.get("method")
+            item["properties"]["quality:cloud_mask_source"] = cloud_report.get("source")
+            item["properties"]["quality:cloud_mask_derived"] = bool(cloud_report.get("derived", False))
+            item["properties"]["quality:cloud_mask_ratio"] = cloud_report.get("masked_ratio")
+        quality_masks = cube_info.get("quality_masks")
+        if isinstance(quality_masks, dict):
+            for mask_name, mask_info in quality_masks.items():
+                if not isinstance(mask_info, dict):
+                    continue
+                item["assets"][f"quality_mask_{mask_name}"] = {
+                    "href": str(mask_info.get("cube_uri") or ""),
+                    "type": "application/zarr",
+                    "roles": ["quality-mask", str(mask_name)],
+                    "title": f"Quality mask: {mask_name}",
+                }
         items[patch_id] = item
         self._write_catalog(payload)
         return {"catalog_path": str(self.catalog_path), "item_id": patch_id}
@@ -78,6 +96,18 @@ class StacCatalogIndex:
             "item_id": patch_id,
             "item_deleted": removed,
             "remaining_items": len(items),
+        }
+
+    def purge_all_items(self) -> dict[str, Any]:
+        payload = self._read_catalog()
+        items = payload.setdefault("items", {})
+        deleted = len(items)
+        payload["items"] = {}
+        self._write_catalog(payload)
+        return {
+            "catalog_path": str(self.catalog_path),
+            "items_deleted": deleted,
+            "remaining_items": 0,
         }
 
     def _read_catalog(self) -> dict[str, Any]:

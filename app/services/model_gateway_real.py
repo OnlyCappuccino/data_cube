@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -42,12 +42,25 @@ class GatewayRuntimeSettings(BaseSettings):
     mm_text_api_key: str = "EMPTY"
     mm_text_model: str = "qwen2.5:14b-instruct"
     mm_text_timeout_seconds: float = 90.0
+    mm_text_max_tokens: int = 512
+    mm_chat_response_format: str = "text"
 
     mm_vision_base_url: str = "http://host.docker.internal:11434/v1"
     mm_vision_api_key: str = "EMPTY"
     mm_vision_model: str = "qwen2.5vl:7b"
-    mm_vision_timeout_seconds: float = 120.0
+    mm_vision_timeout_seconds: float = 240.0
+    mm_vision_max_tokens: int = 800
     mm_vision_max_image_side: int = 1024
+    mm_request_max_attempts: int = 2
+    mm_request_retry_backoff_seconds: float = 2.0
+    mm_request_retry_timeout_multiplier: float = 1.8
+    mm_structured_parse_max_attempts: int = 2
+    mm_structured_parse_retry_backoff_seconds: float = 0.5
+    mm_json_repair_max_tokens: int = 512
+    mm_force_json_for_structured_tasks: bool = True
+    mm_debug_dump_on_parse_failure: bool = True
+    mm_debug_dump_dir: str = "/runtime/debug/model_gateway"
+    mm_debug_dump_max_chars: int = 20000
 
     clip_base_url: str = "http://host.docker.internal:9001"
     clip_text_endpoint: str = "/embed_text"
@@ -119,13 +132,46 @@ class EvidenceExtractSchema(BaseModel):
     reasoning: dict[str, Any] = Field(default_factory=dict)
 
 
+class OpenSemanticTermSchemaItem(BaseModel):
+    term: str
+    raw_label: str | None = None
+    mllm_score: float = 0.5
+    evidence_text: str | None = None
+    location_region: str | list[float] | None = None
+
+
+class OpenSemanticTermsSchema(BaseModel):
+    terms: list[OpenSemanticTermSchemaItem] = Field(default_factory=list)
+    reasoning: dict[str, Any] = Field(default_factory=dict)
+
+
+class JsonParseAfterRepairError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_text: str,
+        repaired_text: str | None,
+        schema_hint: str,
+        first_error: Exception,
+        second_error: Exception | None,
+    ) -> None:
+        super().__init__(message)
+        self.raw_text = raw_text
+        self.repaired_text = repaired_text
+        self.schema_hint = schema_hint
+        self.first_error = first_error
+        self.second_error = second_error
+
+
 class RemoteClipRuntime:
-    def __init__(self, torch_module, processor, tokenizer, model, device: str):
+    def __init__(self, torch_module, processor, tokenizer, model, device: str, processor_kind: str = "hf"):
         self.torch = torch_module
         self.processor = processor
         self.tokenizer = tokenizer
         self.model = model
         self.device = device
+        self.processor_kind = processor_kind
 
 
 class RealModelGatewayBackend:
@@ -148,31 +194,45 @@ class RealModelGatewayBackend:
             "cooccurs_with, visually_associated_with, contextually_related_to, "
             "suspected_inundation, near_uncertain, possible_confusion_with."
         )
-        payload = self._call_chat_completion(
-            base_url=self.settings.mm_text_base_url,
-            api_key=self.settings.mm_text_api_key,
-            model=self.settings.mm_text_model,
-            timeout=self.settings.mm_text_timeout_seconds,
-            messages=[
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": text},
-            ],
-        )
-        raw_content = self._extract_chat_content(payload)
-        parsed = self._parse_json_with_repair(
-            raw_content,
-            schema_hint=(
-                "{\"required_concepts\":[],\"excluded_concepts\":[],\"unresolved_terms\":[],"
-                "\"required_relations\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\"}],"
-                "\"excluded_relations\":[],\"reasoning\":{}}"
-            ),
-            base_url=self.settings.mm_text_base_url,
-            api_key=self.settings.mm_text_api_key,
-            model=self.settings.mm_text_model,
-            timeout=self.settings.mm_text_timeout_seconds,
+        decompose_messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text},
+        ]
+        raw_content = ""
+        decompose_schema_hint = (
+            "{\"required_concepts\":[],\"excluded_concepts\":[],\"unresolved_terms\":[],"
+            "\"required_relations\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\"}],"
+            "\"excluded_relations\":[],\"reasoning\":{}}"
         )
         try:
-            parsed = DecomposeSchema.model_validate(parsed).model_dump()
+            parsed, raw_content = self._call_structured_json_with_retry(
+                request_label="mm_text_decompose",
+                messages=decompose_messages,
+                schema_hint=decompose_schema_hint,
+                base_url=self.settings.mm_text_base_url,
+                api_key=self.settings.mm_text_api_key,
+                model=self.settings.mm_text_model,
+                timeout=self.settings.mm_text_timeout_seconds,
+                max_tokens=self.settings.mm_text_max_tokens,
+                repair_max_tokens=self.settings.mm_text_max_tokens,
+            )
+        except Exception as exc:
+            self._dump_parse_failure_artifact(
+                stage="decompose_task",
+                model=self.settings.mm_text_model,
+                image_uri=None,
+                candidate_concepts=None,
+                metadata={"query_text": text},
+                error=exc,
+                raw_content=raw_content,
+                repaired_content=(exc.repaired_text if isinstance(exc, JsonParseAfterRepairError) else None),
+                schema_hint=(
+                    exc.schema_hint if isinstance(exc, JsonParseAfterRepairError) else decompose_schema_hint
+                ),
+            )
+            raise
+        try:
+            parsed = DecomposeSchema.model_validate(self._coerce_reasoning_payload(parsed)).model_dump()
         except ValidationError as exc:
             logger.warning("decompose_task schema validation failed, fallback to empty concepts: %s", exc)
             parsed = {
@@ -231,41 +291,56 @@ class RealModelGatewayBackend:
         metadata_text = json.dumps(metadata, ensure_ascii=False)
         candidates_text = json.dumps(candidate_concepts, ensure_ascii=False)
 
-        payload = self._call_chat_completion(
-            base_url=self.settings.mm_vision_base_url,
-            api_key=self.settings.mm_vision_api_key,
-            model=self.settings.mm_vision_model,
-            timeout=self.settings.mm_vision_timeout_seconds,
-            messages=[
-                {"role": "system", "content": prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": f"candidate_concepts={candidates_text}\nmetadata={metadata_text}",
-                        },
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                },
-            ],
+        evidence_messages = [
+            {"role": "system", "content": prompt},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"candidate_concepts={candidates_text}\nmetadata={metadata_text}",
+                    },
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+        ]
+        raw_content = ""
+        evidence_schema_hint = (
+            "{\"semantic_evidence\":[{\"concept\":\"\",\"status\":\"uncertain\",\"confidence\":0.5}],"
+            "\"relation_evidence\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\","
+            "\"status\":\"uncertain\",\"confidence\":0.5}],\"unresolved_terms\":[],\"reasoning\":{}}"
         )
-        raw_content = self._extract_chat_content(payload)
         try:
-            parsed = self._parse_json_with_repair(
-                raw_content,
-                schema_hint=(
-                    "{\"semantic_evidence\":[{\"concept\":\"\",\"status\":\"uncertain\",\"confidence\":0.5}],"
-                    "\"relation_evidence\":[{\"source_concept\":\"\",\"relation\":\"\",\"target_concept\":\"\","
-                    "\"status\":\"uncertain\",\"confidence\":0.5}],\"unresolved_terms\":[],\"reasoning\":{}}"
-                ),
+            parsed, raw_content = self._call_structured_json_with_retry(
+                request_label="mm_vision_extract",
+                messages=evidence_messages,
+                schema_hint=evidence_schema_hint,
                 base_url=self.settings.mm_vision_base_url,
                 api_key=self.settings.mm_vision_api_key,
                 model=self.settings.mm_vision_model,
                 timeout=self.settings.mm_vision_timeout_seconds,
+                max_tokens=self.settings.mm_vision_max_tokens,
+                repair_max_tokens=self.settings.mm_json_repair_max_tokens,
+                validator=lambda payload: EvidenceExtractSchema.model_validate(
+                    self._coerce_reasoning_payload(payload)
+                ).model_dump(),
             )
-            parsed = EvidenceExtractSchema.model_validate(parsed).model_dump()
         except Exception as exc:
+            self._dump_parse_failure_artifact(
+                stage="extract_semantic_evidence",
+                model=self.settings.mm_vision_model,
+                image_uri=image_uri,
+                candidate_concepts=candidate_concepts,
+                metadata=metadata,
+                error=exc,
+                raw_content=raw_content,
+                repaired_content=(exc.repaired_text if isinstance(exc, JsonParseAfterRepairError) else None),
+                schema_hint=(
+                    exc.schema_hint
+                    if isinstance(exc, JsonParseAfterRepairError)
+                    else evidence_schema_hint
+                ),
+            )
             logger.warning("extract_semantic_evidence parse/validation failed, fallback to CLIP-only evidence: %s", exc)
             return self._clip_only_evidence_fallback(
                 candidate_concepts=candidate_concepts,
@@ -283,6 +358,77 @@ class RealModelGatewayBackend:
                 "semantic_evidence": [self._semantic_evidence_to_payload(item) for item in evidence],
                 "relation_evidence": [self._relation_to_payload(rel) for rel in relations],
                 "unresolved_terms": unresolved_terms,
+                "reasoning": parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {},
+            }
+        )
+        return output.model_dump()
+
+    def extract_open_semantic_terms(
+        self,
+        image_uri: str,
+        metadata: dict[str, Any],
+        max_terms: int,
+    ) -> dict[str, Any]:
+        max_terms = max(1, min(int(max_terms), 50))
+        prompt = (
+            "You are an open-vocabulary geospatial vision recognizer. "
+            "Return JSON only with keys: terms (object[]), reasoning (object). "
+            "Freely identify visible semantic labels in the image without using a fixed ontology. "
+            "Each term object keys: term, raw_label(optional), mllm_score(0..1), "
+            "evidence_text(optional), location_region(optional). "
+            f"Return at most {max_terms} concise semantic terms. "
+            "Use short snake_case English terms when possible. Do not output relations."
+        )
+        image_url = self._to_image_data_url_if_local(image_uri)
+        metadata_text = json.dumps(metadata, ensure_ascii=False)
+        messages = [
+            {"role": "system", "content": prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"metadata={metadata_text}"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+        ]
+        schema_hint = (
+            "{\"terms\":[{\"term\":\"building\",\"raw_label\":\"building\",\"mllm_score\":0.8,"
+            "\"evidence_text\":\"visible rooftops\",\"location_region\":\"center\"}],\"reasoning\":{}}"
+        )
+        raw_content = ""
+        try:
+            parsed, raw_content = self._call_structured_json_with_retry(
+                request_label="mm_vision_open_terms",
+                messages=messages,
+                schema_hint=schema_hint,
+                base_url=self.settings.mm_vision_base_url,
+                api_key=self.settings.mm_vision_api_key,
+                model=self.settings.mm_vision_model,
+                timeout=self.settings.mm_vision_timeout_seconds,
+                max_tokens=self.settings.mm_vision_max_tokens,
+                repair_max_tokens=self.settings.mm_json_repair_max_tokens,
+                validator=lambda payload: OpenSemanticTermsSchema.model_validate(
+                    self._coerce_reasoning_payload(payload)
+                ).model_dump(),
+            )
+        except Exception as exc:
+            self._dump_parse_failure_artifact(
+                stage="extract_open_semantic_terms",
+                model=self.settings.mm_vision_model,
+                image_uri=image_uri,
+                candidate_concepts=None,
+                metadata=metadata,
+                error=exc,
+                raw_content=raw_content,
+                repaired_content=(exc.repaired_text if isinstance(exc, JsonParseAfterRepairError) else None),
+                schema_hint=(exc.schema_hint if isinstance(exc, JsonParseAfterRepairError) else schema_hint),
+            )
+            raise
+
+        normalized_terms = self._normalize_open_semantic_terms(parsed.get("terms"), max_terms=max_terms)
+        output = OpenSemanticTermsSchema.model_validate(
+            {
+                "terms": normalized_terms,
                 "reasoning": parsed.get("reasoning", {}) if isinstance(parsed.get("reasoning"), dict) else {},
             }
         )
@@ -355,7 +501,7 @@ class RealModelGatewayBackend:
             try:
                 import torch  # type: ignore
                 import open_clip  # type: ignore
-                from transformers import CLIPProcessor  # type: ignore
+                from transformers import CLIPImageProcessor  # type: ignore
             except ImportError as exc:
                 raise RuntimeError(
                     "RemoteCLIP local backend requires torch, transformers, and open-clip-torch. "
@@ -365,21 +511,37 @@ class RealModelGatewayBackend:
             device = self._resolve_clip_device(torch)
             model_name, checkpoint_path = self._resolve_remoteclip_model_spec()
             logger.info(
-                "Loading CLIP processor: processor_id=%s cache_dir=%s",
+                "Loading CLIP image processor: processor_id=%s cache_dir=%s",
                 self.settings.clip_processor_id,
                 self.settings.clip_cache_dir or "<default>",
             )
-            processor = CLIPProcessor.from_pretrained(
-                self.settings.clip_processor_id,
-                cache_dir=self.settings.clip_cache_dir,
-            )
+            processor_kind = "hf"
+            try:
+                processor = CLIPImageProcessor.from_pretrained(
+                    self.settings.clip_processor_id,
+                    cache_dir=self.settings.clip_cache_dir,
+                )
+                model = open_clip.create_model(model_name).to(device)
+            except Exception as exc:
+                # Some local/offline Hugging Face caches only contain broken or partial
+                # OpenAI processor files. Keep RemoteCLIP usable by falling back to
+                # OpenCLIP's preprocessing transform for the same architecture.
+                logger.warning(
+                    "OpenAI CLIP image processor unavailable, falling back to OpenCLIP transform: %s",
+                    exc,
+                )
+                processor_kind = "open_clip"
+                model, _preprocess_train, processor = open_clip.create_model_and_transforms(
+                    model_name,
+                    pretrained=None,
+                )
+                model = model.to(device)
             logger.info(
                 "Loading CLIP model: model_id=%s model_name=%s checkpoint=%s",
                 self.settings.clip_model_id,
                 model_name,
                 checkpoint_path,
             )
-            model = open_clip.create_model(model_name).to(device)
             state_dict = self._load_remoteclip_state_dict(torch, checkpoint_path)
             incompatible = model.load_state_dict(state_dict, strict=False)
             if incompatible.missing_keys or incompatible.unexpected_keys:
@@ -398,6 +560,7 @@ class RealModelGatewayBackend:
                 tokenizer=tokenizer,
                 model=model,
                 device=device,
+                processor_kind=processor_kind,
             )
             self._smoke_test_remoteclip_runtime(runtime)
             self._clip_runtime = runtime
@@ -531,14 +694,22 @@ class RealModelGatewayBackend:
     def _embed_image_remoteclip(self, image_uri: str) -> list[float]:
         runtime = self._ensure_remoteclip_runtime()
         image = self._load_image(image_uri)
-        inputs = runtime.processor(images=image, return_tensors="pt")
-        pixel_values = inputs["pixel_values"]
-        if hasattr(pixel_values, "to"):
-            pixel_values = pixel_values.to(runtime.device)
+        pixel_values = self._remoteclip_pixel_values(runtime, image)
         with runtime.torch.no_grad():
             features = runtime.model.encode_image(pixel_values)
         normalized = self._normalize_features(runtime.torch, features)
         return normalized[0].detach().cpu().tolist()
+
+    @staticmethod
+    def _remoteclip_pixel_values(runtime: RemoteClipRuntime, image):
+        if runtime.processor_kind == "open_clip":
+            pixel_values = runtime.processor(image)
+            if hasattr(pixel_values, "dim") and pixel_values.dim() == 3:
+                pixel_values = pixel_values.unsqueeze(0)
+            return pixel_values.to(runtime.device) if hasattr(pixel_values, "to") else pixel_values
+        inputs = runtime.processor(images=image, return_tensors="pt")
+        pixel_values = inputs["pixel_values"]
+        return pixel_values.to(runtime.device) if hasattr(pixel_values, "to") else pixel_values
 
     def _smoke_test_remoteclip_runtime(self, runtime: RemoteClipRuntime) -> None:
         try:
@@ -552,10 +723,7 @@ class RealModelGatewayBackend:
         text_tokens = runtime.tokenizer(["smoke test"])
         if hasattr(text_tokens, "to"):
             text_tokens = text_tokens.to(runtime.device)
-        image_inputs = runtime.processor(images=dummy, return_tensors="pt")
-        pixel_values = image_inputs["pixel_values"]
-        if hasattr(pixel_values, "to"):
-            pixel_values = pixel_values.to(runtime.device)
+        pixel_values = self._remoteclip_pixel_values(runtime, dummy)
         with runtime.torch.no_grad():
             text_features = runtime.model.encode_text(text_tokens)
             image_features = runtime.model.encode_image(pixel_values)
@@ -617,22 +785,245 @@ class RealModelGatewayBackend:
             state_dict[normalized_key] = value
         return state_dict
 
+    def _structured_response_format(self) -> str | None:
+        if self.settings.mm_force_json_for_structured_tasks:
+            return "json_object"
+        preferred = (self.settings.mm_chat_response_format or "text").strip().lower()
+        if not preferred or preferred == "none":
+            return None
+        return preferred
+
+    def _call_structured_json_with_retry(
+        self,
+        *,
+        request_label: str,
+        messages: list[dict[str, Any]],
+        schema_hint: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float,
+        max_tokens: int | None,
+        repair_max_tokens: int | None,
+        validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        parse_attempts = max(1, int(self.settings.mm_structured_parse_max_attempts))
+        raw_content = ""
+        last_exc: Exception | None = None
+        for parse_attempt in range(1, parse_attempts + 1):
+            attempt_messages = self._structured_retry_messages(
+                messages=messages,
+                schema_hint=schema_hint,
+                parse_attempt=parse_attempt,
+            )
+            payload = self._call_chat_completion(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                timeout=timeout,
+                max_tokens=max_tokens,
+                response_format_override=self._structured_response_format(),
+                request_label=f"{request_label}:attempt{parse_attempt}",
+                messages=attempt_messages,
+            )
+            raw_content = self._extract_chat_content(payload)
+            try:
+                parsed = self._parse_json_with_repair(
+                    raw_content,
+                    schema_hint=schema_hint,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    timeout=timeout,
+                    max_tokens=repair_max_tokens,
+                )
+                if validator is not None:
+                    parsed = validator(parsed)
+                if parse_attempt > 1:
+                    logger.info(
+                        "%s recovered structured parse on attempt %s/%s",
+                        request_label,
+                        parse_attempt,
+                        parse_attempts,
+                    )
+                return parsed, raw_content
+            except Exception as exc:
+                last_exc = exc
+                if parse_attempt >= parse_attempts:
+                    raise
+                backoff = float(self.settings.mm_structured_parse_retry_backoff_seconds) * (2 ** (parse_attempt - 1))
+                logger.warning(
+                    "%s structured parse failed attempt %s/%s, retrying: %s",
+                    request_label,
+                    parse_attempt,
+                    parse_attempts,
+                    exc,
+                )
+                if backoff > 0:
+                    time.sleep(backoff)
+
+        if last_exc is not None:
+            raise RuntimeError(f"{request_label} failed structured parse after retries: {last_exc}") from last_exc
+        raise RuntimeError(f"{request_label} failed structured parse with unknown error")
+
+    @staticmethod
+    def _structured_retry_messages(
+        *,
+        messages: list[dict[str, Any]],
+        schema_hint: str,
+        parse_attempt: int,
+    ) -> list[dict[str, Any]]:
+        if parse_attempt <= 1:
+            return list(messages)
+        strict_instruction = {
+            "role": "system",
+            "content": (
+                "CRITICAL OUTPUT CONTRACT: return exactly one valid JSON object and nothing else. "
+                "No markdown fences, no comments, no prose, no trailing commas. "
+                f"Use this schema skeleton: {schema_hint}"
+            ),
+        }
+        return [strict_instruction, *messages]
+
     def _call_chat_completion(
         self,
         base_url: str,
         api_key: str,
         model: str,
         timeout: float,
+        max_tokens: int | None,
         messages: list[dict[str, Any]],
+        response_format_override: str | None = None,
+        request_label: str = "chat_completion",
     ) -> dict[str, Any]:
         url = self._join_url(base_url, "/chat/completions")
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "temperature": 0,
-            "response_format": {"type": "json_object"},
             "messages": messages,
         }
-        return self._post_json(url=url, api_key=api_key, timeout=timeout, body=body)
+        if isinstance(max_tokens, int) and max_tokens > 0:
+            body["max_tokens"] = max_tokens
+        preferred_format = (response_format_override or self.settings.mm_chat_response_format or "text").strip().lower()
+        if preferred_format and preferred_format != "none":
+            body["response_format"] = {"type": preferred_format}
+        attempts = max(1, int(self.settings.mm_request_max_attempts))
+        current_timeout = float(timeout)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._call_chat_completion_once(
+                    url=url,
+                    api_key=api_key,
+                    timeout=current_timeout,
+                    body=body,
+                    request_label=request_label,
+                )
+            except RuntimeError as exc:
+                if attempt >= attempts or not self._is_retryable_chat_error(exc):
+                    raise
+                backoff = float(self.settings.mm_request_retry_backoff_seconds) * (2 ** (attempt - 1))
+                logger.warning(
+                    "%s retrying attempt=%s/%s timeout=%.1fs reason=%s",
+                    request_label,
+                    attempt + 1,
+                    attempts,
+                    current_timeout,
+                    exc,
+                )
+                time.sleep(max(0.0, backoff))
+                current_timeout = max(
+                    current_timeout,
+                    float(timeout) * float(self.settings.mm_request_retry_timeout_multiplier),
+                )
+        raise RuntimeError("chat/completions failed after retries")
+
+    @staticmethod
+    def _is_retryable_chat_error(exc: RuntimeError) -> bool:
+        text = str(exc).lower()
+        return (
+            "timed out" in text
+            or "timeout" in text
+            or "request failed" in text
+            or "upstream error 5" in text
+            or "connection reset" in text
+            or "temporarily unavailable" in text
+        )
+
+    def _call_chat_completion_once(
+        self,
+        url: str,
+        api_key: str,
+        timeout: float,
+        body: dict[str, Any],
+        request_label: str,
+    ) -> dict[str, Any]:
+        try:
+            return self._post_json(url=url, api_key=api_key, timeout=timeout, body=body)
+        except RuntimeError as exc:
+            err_text = str(exc).lower()
+            if not self._should_try_response_format_fallback(body=body, error_text=err_text):
+                raise
+
+            # Fallback 1: try json_schema (required by some local OpenAI-compatible servers, e.g. LM Studio).
+            current_type = self._response_format_type(body)
+            if current_type != "json_schema":
+                retry_body = dict(body)
+                retry_body["response_format"] = self._generic_json_schema_response_format()
+                try:
+                    logger.warning("%s response_format incompatible, fallback to json_schema", request_label)
+                    return self._post_json(url=url, api_key=api_key, timeout=timeout, body=retry_body)
+                except RuntimeError as second_exc:
+                    second_text = str(second_exc).lower()
+                    if not self._should_try_response_format_fallback(body=retry_body, error_text=second_text):
+                        raise
+
+            # Fallback 2: force text mode (works with many OpenAI-compatible local servers).
+            retry_body = dict(body)
+            retry_body["response_format"] = {"type": "text"}
+            try:
+                logger.warning("%s response_format incompatible, fallback to text", request_label)
+                return self._post_json(url=url, api_key=api_key, timeout=timeout, body=retry_body)
+            except RuntimeError as second_exc:
+                second_text = str(second_exc).lower()
+                if not self._should_try_response_format_fallback(body=retry_body, error_text=second_text):
+                    raise
+
+            # Fallback 3: remove response_format completely.
+            retry_body = dict(body)
+            retry_body.pop("response_format", None)
+            logger.warning("%s response_format still incompatible, fallback to no response_format", request_label)
+            return self._post_json(url=url, api_key=api_key, timeout=timeout, body=retry_body)
+
+    @staticmethod
+    def _should_try_response_format_fallback(body: dict[str, Any], error_text: str) -> bool:
+        if "response_format" not in body:
+            return False
+        if "response_format" in error_text:
+            return True
+        return "upstream error 4" in error_text or "upstream error 5" in error_text
+
+    @staticmethod
+    def _response_format_type(body: dict[str, Any]) -> str:
+        response_format = body.get("response_format")
+        if not isinstance(response_format, dict):
+            return ""
+        response_type = response_format.get("type")
+        if not isinstance(response_type, str):
+            return ""
+        return response_type.strip().lower()
+
+    @staticmethod
+    def _generic_json_schema_response_format() -> dict[str, Any]:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_output",
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": True,
+                },
+            },
+        }
 
     def _post_json(
         self,
@@ -686,22 +1077,81 @@ class RealModelGatewayBackend:
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices:
             raise RuntimeError("Chat completion response missing choices.")
-        message = choices[0].get("message", {})
-        content = message.get("content")
-        if isinstance(content, list):
+
+        first_choice = choices[0]
+        if not isinstance(first_choice, dict):
+            raise RuntimeError("Chat completion first choice must be object.")
+
+        message = first_choice.get("message")
+        if isinstance(message, dict):
+            # Standard OpenAI-like path.
+            content = RealModelGatewayBackend._extract_text_from_value(message.get("content"))
+            if content:
+                return content
+
+            # LM Studio may place structured output in reasoning_content with empty content.
+            reasoning_content = RealModelGatewayBackend._extract_text_from_value(message.get("reasoning_content"))
+            if reasoning_content:
+                return reasoning_content
+
+            # Additional compatibility fields used by some local servers.
+            alt_reasoning = RealModelGatewayBackend._extract_text_from_value(
+                message.get("reasoning") or message.get("output_text")
+            )
+            if alt_reasoning:
+                return alt_reasoning
+
+        # Non-chat completion compatibility.
+        choice_text = RealModelGatewayBackend._extract_text_from_value(
+            first_choice.get("text") or first_choice.get("content")
+        )
+        if choice_text:
+            return choice_text
+
+        raise RuntimeError(
+            "Chat completion content is empty (checked message.content, message.reasoning_content, choice.text)."
+        )
+
+    @staticmethod
+    def _extract_text_from_value(value: Any) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
             parts: list[str] = []
-            for item in content:
-                if isinstance(item, dict):
-                    txt = item.get("text")
-                    if isinstance(txt, str):
-                        parts.append(txt)
-            content = "\n".join(parts)
-        if not isinstance(content, str):
-            raise RuntimeError("Chat completion content must be string.")
-        return content
+            for item in value:
+                if isinstance(item, str):
+                    text = item.strip()
+                    if text:
+                        parts.append(text)
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                for key in ("text", "content", "value"):
+                    candidate = item.get(key)
+                    if isinstance(candidate, str):
+                        text = candidate.strip()
+                        if text:
+                            parts.append(text)
+                            break
+            return "\n".join(parts).strip()
+        if isinstance(value, dict):
+            for key in ("text", "content", "value"):
+                candidate = value.get(key)
+                if isinstance(candidate, str):
+                    text = candidate.strip()
+                    if text:
+                        return text
+        return ""
 
     @staticmethod
     def _parse_json_content(text: str) -> dict[str, Any]:
+        text = (text or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 3:
+                text = "\n".join(lines[1:-1]).strip()
+                if text.lower().startswith("json"):
+                    text = text[4:].lstrip()
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
@@ -726,6 +1176,7 @@ class RealModelGatewayBackend:
         api_key: str,
         model: str,
         timeout: float,
+        max_tokens: int | None,
     ) -> dict[str, Any]:
         try:
             return self._parse_json_content(text)
@@ -737,12 +1188,18 @@ class RealModelGatewayBackend:
                 api_key=api_key,
                 model=model,
                 timeout=timeout,
+                max_tokens=max_tokens,
             )
             try:
                 return self._parse_json_content(repaired_text)
             except Exception as second_error:
-                raise RuntimeError(
-                    f"JSON parse failed after repair. first={first_error}; second={second_error}"
+                raise JsonParseAfterRepairError(
+                    f"JSON parse failed after repair. first={first_error}; second={second_error}",
+                    raw_text=text,
+                    repaired_text=repaired_text,
+                    schema_hint=schema_hint,
+                    first_error=first_error,
+                    second_error=second_error,
                 ) from second_error
 
     def _repair_json_text(
@@ -753,12 +1210,16 @@ class RealModelGatewayBackend:
         api_key: str,
         model: str,
         timeout: float,
+        max_tokens: int | None,
     ) -> str:
         payload = self._call_chat_completion(
             base_url=base_url,
             api_key=api_key,
             model=model,
             timeout=timeout,
+            max_tokens=max_tokens,
+            response_format_override=self._structured_response_format(),
+            request_label="json_repair",
             messages=[
                 {
                     "role": "system",
@@ -778,6 +1239,66 @@ class RealModelGatewayBackend:
             ],
         )
         return self._extract_chat_content(payload)
+
+    def _dump_parse_failure_artifact(
+        self,
+        *,
+        stage: str,
+        model: str,
+        image_uri: str | None,
+        candidate_concepts: list[str] | None,
+        metadata: dict[str, Any] | None,
+        error: Exception,
+        raw_content: str | None,
+        repaired_content: str | None,
+        schema_hint: str | None,
+    ) -> None:
+        if not self.settings.mm_debug_dump_on_parse_failure:
+            return
+        try:
+            dump_dir = Path(self.settings.mm_debug_dump_dir)
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            artifact_path = dump_dir / f"{stage}-{ts}-{uuid.uuid4().hex[:8]}.json"
+            max_chars = max(256, int(self.settings.mm_debug_dump_max_chars))
+            payload = {
+                "stage": stage,
+                "model": model,
+                "error": str(error),
+                "image_uri": image_uri,
+                "candidate_concepts": candidate_concepts or [],
+                "metadata": metadata or {},
+                "schema_hint": self._truncate_debug_text(schema_hint, max_chars),
+                "raw_content": self._truncate_debug_text(raw_content, max_chars),
+                "repaired_content": self._truncate_debug_text(repaired_content, max_chars),
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            artifact_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.warning("saved parse failure artifact: %s", artifact_path)
+        except Exception as dump_exc:
+            logger.warning("failed to write parse failure artifact: %s", dump_exc)
+
+    @staticmethod
+    def _coerce_reasoning_payload(payload: Any) -> Any:
+        """Keep useful model output when local servers return reasoning as plain text."""
+        if not isinstance(payload, dict):
+            return payload
+        out = dict(payload)
+        reasoning = out.get("reasoning")
+        if reasoning is None:
+            out["reasoning"] = {}
+        elif not isinstance(reasoning, dict):
+            out["reasoning"] = {"text": str(reasoning)}
+        return out
+
+    @staticmethod
+    def _truncate_debug_text(text: str | None, limit: int) -> str | None:
+        if text is None:
+            return None
+        if len(text) <= limit:
+            return text
+        head = text[:limit]
+        return f"{head}\n...[truncated {len(text) - limit} chars]"
 
     def _clip_only_evidence_fallback(
         self,
@@ -875,6 +1396,41 @@ class RealModelGatewayBackend:
 
     def _normalize_concepts(self, raw: Any) -> list[str]:
         return self._normalize_terms(raw)
+
+    @staticmethod
+    def _normalize_open_semantic_terms(raw: Any, *, max_terms: int) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            term = normalize_token(item.get("term") or item.get("label") or item.get("name"))
+            if not term or term in seen:
+                continue
+            seen.add(term)
+            score_raw = item.get("mllm_score", item.get("confidence", 0.5))
+            try:
+                mllm_score = float(score_raw)
+            except Exception:
+                mllm_score = 0.5
+            out.append(
+                {
+                    "term": term,
+                    "raw_label": str(item.get("raw_label") or item.get("term") or term),
+                    "mllm_score": max(0.0, min(1.0, mllm_score)),
+                    "evidence_text": (
+                        str(item.get("evidence_text")) if item.get("evidence_text") is not None else None
+                    ),
+                    "location_region": (
+                        str(item.get("location_region")) if item.get("location_region") is not None else None
+                    ),
+                }
+            )
+            if len(out) >= max_terms:
+                break
+        return out
 
     def _normalize_relation_items(self, raw: Any, provenance: str) -> list[RelationEvidence]:
         if not isinstance(raw, list):

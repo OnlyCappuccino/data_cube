@@ -18,3 +18,11 @@ tests/
 dist/
 build/
 *.egg-info/
+scripts/
+.gitignore
+experiments/
+logs/
+patches/
+reports/
+
+

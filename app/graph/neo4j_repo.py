@@ -111,6 +111,36 @@ class Neo4jGraphRepository:
             session.run("CREATE INDEX patch_quality_idx IF NOT EXISTS FOR (p:Patch) ON (p.quality_score)")
             session.run("CREATE INDEX patch_cloud_ratio_idx IF NOT EXISTS FOR (p:Patch) ON (p.cloud_ratio)")
 
+    @staticmethod
+    def _payload_confidence(payload: dict[str, Any]) -> float:
+        fused = payload.get("fused_confidence")
+        if isinstance(fused, (int, float)):
+            return float(fused)
+        conf = payload.get("confidence")
+        if isinstance(conf, (int, float)):
+            return float(conf)
+        return 0.0
+
+    @classmethod
+    def _dedupe_evidence_payload(cls, evidence_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        deduped: dict[str, dict[str, Any]] = {}
+        for item in evidence_payload:
+            evidence_id = item.get("evidence_id")
+            if not isinstance(evidence_id, str) or not evidence_id.strip():
+                continue
+            previous = deduped.get(evidence_id)
+            if previous is None:
+                deduped[evidence_id] = item
+                continue
+            prev_status = str(previous.get("status") or "").strip().lower()
+            next_status = str(item.get("status") or "").strip().lower()
+            if prev_status == "absent" and next_status != "absent":
+                deduped[evidence_id] = item
+                continue
+            if cls._payload_confidence(item) >= cls._payload_confidence(previous):
+                deduped[evidence_id] = item
+        return list(deduped.values())
+
     def upsert_patch(self, patch: PatchRecord) -> None:
         evidence_payload = [
             {
@@ -138,12 +168,19 @@ class Neo4jGraphRepository:
                 "fused_confidence": ev.fused_confidence,
                 "concept_type": ev.concept_type,
                 "concept_negative": ev.concept_negative,
+                "evidence_type": ev.evidence_type,
+                "probe_score": ev.probe_score,
+                "probe_model_version": ev.probe_model_version,
+                "mllm_raw_status": ev.mllm_raw_status,
+                "mllm_raw_confidence": ev.mllm_raw_confidence,
+                "mllm_presence_score": ev.mllm_presence_score,
                 "concept_embedding": (
                     ev.concept_embedding or patch.concept_embeddings.get(ev.concept)
                 ),
             }
             for ev in patch.semantic_evidence
         ]
+        evidence_payload = self._dedupe_evidence_payload(evidence_payload)
         relation_payload = [
             {
                 "source_concept": rel.source_concept,
@@ -196,7 +233,7 @@ class Neo4jGraphRepository:
         WITH p
         OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(old:SemanticEvidence)
         DETACH DELETE old
-        WITH p
+        WITH DISTINCT p
         UNWIND $evidence AS ev
             MERGE (c:Concept {name: ev.concept})
             SET c.type = coalesce(ev.concept_type, c.type),
@@ -227,11 +264,17 @@ class Neo4jGraphRepository:
                 mllm_score: ev.mllm_score,
                 metadata_score: ev.metadata_score,
                 quality_score: ev.quality_score,
-                fused_confidence: ev.fused_confidence
+                fused_confidence: ev.fused_confidence,
+                evidence_type: ev.evidence_type,
+                probe_score: ev.probe_score,
+                probe_model_version: ev.probe_model_version,
+                mllm_raw_status: ev.mllm_raw_status,
+                mllm_raw_confidence: ev.mllm_raw_confidence,
+                mllm_presence_score: ev.mllm_presence_score
             })
             MERGE (p)-[:HAS_EVIDENCE]->(e)
             MERGE (e)-[:OF_CONCEPT]->(c)
-        WITH p
+        WITH DISTINCT p
         UNWIND $relations AS rel
             MATCH (p)-[:HAS_EVIDENCE]->(src:SemanticEvidence {concept: rel.source_concept})
             MATCH (p)-[:HAS_EVIDENCE]->(dst:SemanticEvidence {concept: rel.target_concept})
@@ -339,7 +382,6 @@ class Neo4jGraphRepository:
             MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
             WHERE c.name IN group
               AND e.status = 'present'
-              AND coalesce(e.fused_confidence, e.confidence, 0.0) >= $present_threshold
         })
         AND all(relc IN $required_relation_groups WHERE EXISTS {
             MATCH (p)-[:HAS_EVIDENCE]->(src:SemanticEvidence)-[:OF_CONCEPT]->(sc:Concept)
@@ -375,6 +417,12 @@ class Neo4jGraphRepository:
             metadata_score: e.metadata_score,
             quality_score: e.quality_score,
             fused_confidence: e.fused_confidence,
+            evidence_type: e.evidence_type,
+            probe_score: e.probe_score,
+            probe_model_version: e.probe_model_version,
+            mllm_raw_status: e.mllm_raw_status,
+            mllm_raw_confidence: e.mllm_raw_confidence,
+            mllm_presence_score: e.mllm_presence_score,
             concept_type: c.type,
             concept_negative: c.negative
         }) AS evidence_rows
@@ -435,15 +483,15 @@ class Neo4jGraphRepository:
         query = """
         CALL {
             WITH $required_concept_groups AS required_concept_groups, $present_threshold AS present_threshold
-            UNWIND range(0, size(required_concept_groups) - 1) AS group_idx
+            UNWIND required_concept_groups AS group_concepts
             MATCH (c:Concept)<-[:OF_CONCEPT]-(e:SemanticEvidence)<-[:HAS_EVIDENCE]-(p:Patch)
-            WHERE c.name IN required_concept_groups[group_idx]
+            WHERE c.name IN group_concepts
               AND e.status = 'present'
-              AND coalesce(e.fused_confidence, e.confidence, 0.0) >= present_threshold
-            RETURN p, group_idx
+            WITH p, group_concepts, max(coalesce(e.fused_confidence, e.confidence, 0.0)) AS group_score
+            RETURN p, count(DISTINCT group_concepts) AS matched_group_count, avg(group_score) AS graph_score
         }
-        WITH p, collect(DISTINCT group_idx) AS matched_group_idx
-        WHERE size(matched_group_idx) = size($required_concept_groups)
+        WITH p, matched_group_count, graph_score
+        WHERE matched_group_count = size($required_concept_groups)
           AND ($time_start IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp >= $time_start))
           AND ($time_end IS NULL OR (p.timestamp IS NOT NULL AND p.timestamp <= $time_end))
           AND ($sensor IS NULL OR p.sensor = $sensor)
@@ -465,7 +513,7 @@ class Neo4jGraphRepository:
                 AND coalesce(r.status, 'present') <> 'absent'
           })
         OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
-        WITH p, collect(DISTINCT {
+        WITH p, graph_score, collect(DISTINCT {
             evidence_id: e.evidence_id,
             concept: c.name,
             status: e.status,
@@ -488,6 +536,12 @@ class Neo4jGraphRepository:
             metadata_score: e.metadata_score,
             quality_score: e.quality_score,
             fused_confidence: e.fused_confidence,
+            evidence_type: e.evidence_type,
+            probe_score: e.probe_score,
+            probe_model_version: e.probe_model_version,
+            mllm_raw_status: e.mllm_raw_status,
+            mllm_raw_confidence: e.mllm_raw_confidence,
+            mllm_presence_score: e.mllm_presence_score,
             concept_type: c.type,
             concept_negative: c.negative
         }) AS evidence_rows
@@ -498,6 +552,7 @@ class Neo4jGraphRepository:
                p.metadata_json AS metadata_json,
                p.embedding AS embedding,
                evidence_rows,
+               graph_score AS graph_score,
                collect(DISTINCT {
                     relation_id: r2.relation_id,
                     patch_id: r2.patch_id,
@@ -519,7 +574,7 @@ class Neo4jGraphRepository:
                     geometry_level: r2.geometry_level
                }) AS relation_rows,
                NULL AS vector_score
-        ORDER BY p.patch_id
+        ORDER BY graph_score DESC, p.patch_id ASC
         LIMIT $limit
         """
         parsed_filters = self._parse_query_filters(filters)
@@ -588,6 +643,20 @@ class Neo4jGraphRepository:
                     ),
                     concept_type=str(row.get("concept_type")) if row.get("concept_type") is not None else None,
                     concept_negative=bool(row.get("concept_negative")) if row.get("concept_negative") is not None else None,
+                    evidence_type=str(row.get("evidence_type")) if row.get("evidence_type") is not None else None,
+                    probe_score=float(row["probe_score"]) if isinstance(row.get("probe_score"), (int, float)) else None,
+                    probe_model_version=str(row.get("probe_model_version")) if row.get("probe_model_version") is not None else None,
+                    mllm_raw_status=str(row.get("mllm_raw_status")) if row.get("mllm_raw_status") is not None else None,
+                    mllm_raw_confidence=(
+                        float(row["mllm_raw_confidence"])
+                        if isinstance(row.get("mllm_raw_confidence"), (int, float))
+                        else None
+                    ),
+                    mllm_presence_score=(
+                        float(row["mllm_presence_score"])
+                        if isinstance(row.get("mllm_presence_score"), (int, float))
+                        else None
+                    ),
                 )
             )
         return result
@@ -646,6 +715,212 @@ class Neo4jGraphRepository:
             )
         return result
 
+
+    def get_patch_embeddings(self, patch_ids: list[str] | None = None) -> dict[str, list[float]]:
+        if patch_ids is not None and not patch_ids:
+            return {}
+        query = """
+        MATCH (p:Patch)
+        WHERE p.embedding IS NOT NULL
+          AND ($patch_ids IS NULL OR p.patch_id IN $patch_ids)
+        RETURN p.patch_id AS patch_id, p.embedding AS embedding
+        """
+        params = {"patch_ids": patch_ids}
+        with self._driver.session(database=self._database) as session:
+            rows = list(session.run(query, params))
+        return {
+            str(row["patch_id"]): [float(x) for x in list(row["embedding"] or [])]
+            for row in rows
+            if row.get("patch_id") and row.get("embedding") is not None
+        }
+
+    def get_patches(self, patch_ids: list[str] | None = None, limit: int | None = None) -> list[CandidatePatch]:
+        if patch_ids is not None and not patch_ids:
+            return []
+        query = """
+        MATCH (p:Patch)
+        WHERE ($patch_ids IS NULL OR p.patch_id IN $patch_ids)
+        OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+        WITH p, collect(DISTINCT {
+            evidence_id: e.evidence_id,
+            concept: c.name,
+            status: e.status,
+            confidence: e.confidence,
+            patch_id: e.patch_id,
+            run_id: e.run_id,
+            prompt_version: e.prompt_version,
+            raw_label: e.raw_label,
+            evidence_text: e.evidence_text,
+            location_region: e.location_region,
+            bbox: e.bbox,
+            geometry_level: e.geometry_level,
+            evidence_scope: e.evidence_scope,
+            spatial_verified: e.spatial_verified,
+            patch_bbox: e.patch_bbox,
+            model_version: e.model_version,
+            source: e.source,
+            clip_score: e.clip_score,
+            mllm_score: e.mllm_score,
+            metadata_score: e.metadata_score,
+            quality_score: e.quality_score,
+            fused_confidence: e.fused_confidence,
+            evidence_type: e.evidence_type,
+            probe_score: e.probe_score,
+            probe_model_version: e.probe_model_version,
+            mllm_raw_status: e.mllm_raw_status,
+            mllm_raw_confidence: e.mllm_raw_confidence,
+            mllm_presence_score: e.mllm_presence_score,
+            concept_type: c.type,
+            concept_negative: c.negative
+        }) AS evidence_rows
+        OPTIONAL MATCH (src2:SemanticEvidence)-[r2:EVIDENCE_RELATION {patch_id: p.patch_id}]->(dst2:SemanticEvidence)
+        RETURN p.patch_id AS patch_id,
+               p.image_uri AS image_uri,
+               p.tensor_uri AS tensor_uri,
+               p.metadata_json AS metadata_json,
+               p.embedding AS embedding,
+               evidence_rows,
+               collect(DISTINCT {
+                    relation_id: r2.relation_id,
+                    patch_id: r2.patch_id,
+                    source_concept: r2.source_concept,
+                    relation: r2.relation,
+                    target_concept: r2.target_concept,
+                    confidence: r2.confidence,
+                    provenance: r2.provenance,
+                    status: r2.status,
+                    source_evidence_id: r2.source_evidence_id,
+                    target_evidence_id: r2.target_evidence_id,
+                    source: r2.source,
+                    evidence_text: r2.evidence_text,
+                    run_id: r2.run_id,
+                    model_version: r2.model_version,
+                    evidence_level: r2.evidence_level,
+                    spatial_verified: r2.spatial_verified,
+                    relation_basis: r2.relation_basis,
+                    geometry_level: r2.geometry_level
+               }) AS relation_rows,
+               NULL AS vector_score
+        ORDER BY p.patch_id
+        """
+        if limit is not None and limit > 0:
+            query = query + " LIMIT $limit"
+        params = {"patch_ids": patch_ids, "limit": int(limit or 0)}
+        return self._run_candidate_query(query, params)
+
+    def graph_summary(self) -> dict[str, object]:
+        with self._driver.session(database=self._database) as session:
+            label_rows = list(
+                session.run(
+                    """
+                    MATCH (n)
+                    UNWIND labels(n) AS label
+                    RETURN label, count(*) AS count
+                    ORDER BY count DESC, label
+                    """
+                )
+            )
+            relation_rows = list(
+                session.run(
+                    """
+                    MATCH ()-[r]->()
+                    RETURN type(r) AS type, count(*) AS count
+                    ORDER BY count DESC, type
+                    """
+                )
+            )
+            status_rows = list(
+                session.run(
+                    """
+                    MATCH (e:SemanticEvidence)
+                    RETURN coalesce(e.status, 'unknown') AS status, count(*) AS count
+                    ORDER BY count DESC, status
+                    """
+                )
+            )
+            source_rows = list(
+                session.run(
+                    """
+                    MATCH (e:SemanticEvidence)
+                    RETURN coalesce(e.source, 'unknown') AS source, count(*) AS count
+                    ORDER BY count DESC, source
+                    LIMIT 30
+                    """
+                )
+            )
+            top_concept_rows = list(
+                session.run(
+                    """
+                    MATCH (e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+                    RETURN c.name AS concept, coalesce(e.status, 'unknown') AS status, count(*) AS count
+                    ORDER BY count DESC, concept
+                    LIMIT 50
+                    """
+                )
+            )
+            patch_row = session.run(
+                """
+                MATCH (p:Patch)
+                OPTIONAL MATCH (p)-[:HAS_EVIDENCE]->(e:SemanticEvidence)
+                WITH p,
+                     count(e) AS evidence_count,
+                     sum(CASE WHEN e.status = 'present' THEN 1 ELSE 0 END) AS present_count,
+                     sum(CASE WHEN e.status = 'uncertain' THEN 1 ELSE 0 END) AS uncertain_count,
+                     sum(CASE WHEN e.status = 'absent' THEN 1 ELSE 0 END) AS absent_count
+                WITH p, evidence_count, present_count, uncertain_count, absent_count
+                ORDER BY present_count ASC, p.patch_id ASC
+                WITH collect({
+                    patch_id: p.patch_id,
+                    evidence_count: evidence_count,
+                    present_count: present_count,
+                    uncertain_count: uncertain_count,
+                    absent_count: absent_count
+                })[0..20] AS sample_patches,
+                count(p) AS patch_count,
+                sum(CASE WHEN present_count = 0 THEN 1 ELSE 0 END) AS zero_present_patch_count
+                RETURN patch_count, zero_present_patch_count, sample_patches
+                """
+            ).single()
+            duplicate_rows = list(
+                session.run(
+                    """
+                    MATCH (p:Patch)-[:HAS_EVIDENCE]->(e:SemanticEvidence)-[:OF_CONCEPT]->(c:Concept)
+                    WITH p.patch_id AS patch_id, c.name AS concept, count(*) AS count
+                    WHERE count > 1
+                    RETURN patch_id, concept, count
+                    ORDER BY count DESC, patch_id, concept
+                    LIMIT 20
+                    """
+                )
+            )
+        return {
+            "label_counts": {str(row["label"]): int(row["count"] or 0) for row in label_rows},
+            "relationship_counts": {str(row["type"]): int(row["count"] or 0) for row in relation_rows},
+            "evidence_status_counts": {str(row["status"]): int(row["count"] or 0) for row in status_rows},
+            "evidence_source_counts": {str(row["source"]): int(row["count"] or 0) for row in source_rows},
+            "patch_count": int(patch_row["patch_count"] or 0) if patch_row is not None else 0,
+            "zero_present_patch_count": (
+                int(patch_row["zero_present_patch_count"] or 0) if patch_row is not None else 0
+            ),
+            "sample_patches": list(patch_row["sample_patches"] or []) if patch_row is not None else [],
+            "top_concepts": [
+                {
+                    "concept": str(row["concept"]),
+                    "status": str(row["status"]),
+                    "count": int(row["count"] or 0),
+                }
+                for row in top_concept_rows
+            ],
+            "duplicate_concept_evidence": [
+                {
+                    "patch_id": str(row["patch_id"]),
+                    "concept": str(row["concept"]),
+                    "count": int(row["count"] or 0),
+                }
+                for row in duplicate_rows
+            ],
+        }
+
     def delete_patch(self, patch_id: str, delete_orphan_concepts: bool = True) -> dict[str, object]:
         query = """
         OPTIONAL MATCH (p:Patch {patch_id: $patch_id})
@@ -683,6 +958,26 @@ class Neo4jGraphRepository:
             "relations_deleted": int(row.get("relation_edges_deleted") or 0),
             "evidence_deleted": int(row.get("evidence_deleted") or 0),
             "concepts_deleted": int(row.get("concepts_deleted") or 0),
+        }
+
+    def purge_all(self) -> dict[str, object]:
+        with self._driver.session(database=self._database) as session:
+            nodes_before_row = session.run("MATCH (n) RETURN count(n) AS cnt").single()
+            rels_before_row = session.run("MATCH ()-[r]->() RETURN count(r) AS cnt").single()
+            nodes_before = int(nodes_before_row["cnt"]) if nodes_before_row is not None else 0
+            relations_before = int(rels_before_row["cnt"]) if rels_before_row is not None else 0
+
+            session.run("MATCH (n) DETACH DELETE n")
+
+            nodes_after_row = session.run("MATCH (n) RETURN count(n) AS cnt").single()
+            rels_after_row = session.run("MATCH ()-[r]->() RETURN count(r) AS cnt").single()
+            nodes_after = int(nodes_after_row["cnt"]) if nodes_after_row is not None else 0
+            relations_after = int(rels_after_row["cnt"]) if rels_after_row is not None else 0
+        return {
+            "nodes_deleted": max(0, nodes_before - nodes_after),
+            "relationships_deleted": max(0, relations_before - relations_after),
+            "nodes_remaining": nodes_after,
+            "relationships_remaining": relations_after,
         }
 
     def close(self) -> None:

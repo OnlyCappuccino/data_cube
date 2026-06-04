@@ -20,10 +20,20 @@ class QueryCreateRequest(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=10)
 
 
+class OpenRecognitionCreateRequest(BaseModel):
+    manifest_path: str = Field(..., description="Path to JSON manifest with sample list.")
+    max_terms_per_image: int | None = Field(default=None, ge=1, le=50)
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+
+
 class DeleteCreateRequest(BaseModel):
     patch_id: str = Field(..., min_length=1)
     delete_orphan_concepts: bool = Field(default=True)
     max_attempts: int | None = Field(default=None, ge=1, le=10)
+
+
+class PurgeAllRequest(BaseModel):
+    delete_task_history: bool = Field(default=True)
 
 
 class TaskAcceptedResponse(BaseModel):
@@ -39,5 +49,6 @@ class TaskStatusResponse(BaseModel):
     max_attempts: int
     error: str | None
     result: dict[str, Any] | None
+    progress: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime

@@ -10,7 +10,6 @@ ARG DEBIAN_MIRROR=deb.debian.org
 WORKDIR /app
 
 COPY pyproject.toml README.md /app/
-COPY app /app/app
 
 RUN set -eux; \
   if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
@@ -25,8 +24,9 @@ RUN set -eux; \
     libopenjp2-7 \
   && rm -rf /var/lib/apt/lists/*
 
+COPY app /app/app
+COPY config /app/config
+
 RUN --mount=type=cache,target=/root/.cache/pip \
   pip install --upgrade pip \
   && pip install ".[${INSTALL_EXTRAS}]"
-
-COPY data /app/data

@@ -4,7 +4,7 @@ from app.graph.neo4j_repo import Neo4jGraphRepository
 
 
 def create_graph_repository(settings: Settings, force_in_memory: bool = False):
-    if force_in_memory:
+    if force_in_memory or str(getattr(settings, "graph_backend", "neo4j")).lower() == "memory":
         repo = InMemoryGraphRepository()
         repo.ensure_schema()
         return repo

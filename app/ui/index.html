@@ -14,6 +14,7 @@
         --ok: #10b981;
         --run: #f59e0b;
         --fail: #ef4444;
+        --neutral: #94a3b8;
         --btn: #0ea5e9;
       }
       * { box-sizing: border-box; }
@@ -54,6 +55,10 @@
         padding: 10px 14px;
         cursor: pointer;
       }
+      .danger-btn {
+        background: linear-gradient(90deg, #b91c1c, #ef4444);
+        margin-left: 8px;
+      }
       .status {
         display: inline-block;
         font-size: 12px;
@@ -61,9 +66,10 @@
         border-radius: 999px;
         margin-left: 8px;
       }
-      .pending, .running { background: rgba(245, 158, 11, 0.2); color: var(--run); }
+      .pending, .running, .canceling { background: rgba(245, 158, 11, 0.2); color: var(--run); }
       .completed { background: rgba(16, 185, 129, 0.2); color: var(--ok); }
       .failed { background: rgba(239, 68, 68, 0.2); color: var(--fail); }
+      .canceled { background: rgba(148, 163, 184, 0.2); color: var(--neutral); }
       .cards {
         margin-top: 14px;
         display: grid;
@@ -115,6 +121,26 @@
       .check-row input[type="checkbox"] {
         width: auto;
       }
+      .progress-info {
+        margin-top: 10px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .progress-track {
+        margin-top: 6px;
+        width: 100%;
+        height: 10px;
+        border-radius: 999px;
+        background: #0b1222;
+        border: 1px solid #334155;
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #22d3ee, #10b981);
+        transition: width 0.25s ease-out;
+      }
       @media (max-width: 1200px) {
         .grid { grid-template-columns: 1fr; }
       }
@@ -134,10 +160,19 @@
             <input id="manifest" value="/data/samples/manifest.json" />
           </div>
           <button id="submit-ingest">提交入库</button>
+          <button id="cancel-ingest" class="danger-btn">终止任务</button>
           <div class="row" style="margin-top: 12px;">
             <strong>入库任务：</strong>
             <span id="ingest-id">-</span>
             <span id="ingest-status" class="status pending">空闲</span>
+          </div>
+          <div class="progress-info">
+            <div id="ingest-progress-text">进度：0 / 0（0%）</div>
+            <div class="progress-track">
+              <div id="ingest-progress-fill" class="progress-fill"></div>
+            </div>
+            <div id="ingest-current-patch" style="margin-top:6px;">当前 Patch：-</div>
+            <div id="ingest-eta" style="margin-top:4px;">速度：-，预计剩余：-</div>
           </div>
           <pre id="ingest-json">等待任务中...</pre>
         </section>
@@ -153,6 +188,7 @@
             <input id="topk" type="number" min="1" max="100" value="5" />
           </div>
           <button id="submit-query">提交查询</button>
+          <button id="cancel-query" class="danger-btn">终止任务</button>
           <div class="row" style="margin-top: 12px;">
             <strong>查询任务：</strong>
             <span id="query-id">-</span>
@@ -172,12 +208,53 @@
             <label for="delete-orphan" style="margin:0;">删除孤立概念节点</label>
           </div>
           <button id="submit-delete">提交删除</button>
+          <button id="cancel-delete" class="danger-btn">终止任务</button>
           <div class="row" style="margin-top: 12px;">
             <strong>删除任务：</strong>
             <span id="delete-id">-</span>
             <span id="delete-status" class="status pending">空闲</span>
           </div>
           <pre id="delete-json">等待任务中...</pre>
+        </section>
+
+        <section class="panel">
+          <h2>清空全量数据（危险）</h2>
+          <button id="refresh-graph-summary">刷新图谱状态</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>图谱状态：</strong>
+            <span id="graph-summary-status" class="status pending">空闲</span>
+          </div>
+          <pre id="graph-summary-json">等待刷新中...</pre>
+          <div class="row check-row">
+            <input id="purge-delete-task-history" type="checkbox" checked />
+            <label for="purge-delete-task-history" style="margin:0;">同时清空任务历史</label>
+          </div>
+          <button id="submit-purge-all" class="danger-btn">清空 Neo4j + Data Cube</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>清空结果：</strong>
+            <span id="purge-status" class="status pending">空闲</span>
+          </div>
+          <pre id="purge-json">等待操作中...</pre>
+        </section>
+
+        <section class="panel">
+          <h2>按 Task ID 查询任务状态</h2>
+          <div class="row">
+            <label for="lookup-task-id">Task ID</label>
+            <input id="lookup-task-id" placeholder="例如：77ea7572-f505-492d-b093-af81fa9366b1" />
+          </div>
+          <div class="row check-row">
+            <input id="lookup-auto-refresh" type="checkbox" checked />
+            <label for="lookup-auto-refresh" style="margin:0;">自动刷新（2 秒）</label>
+          </div>
+          <button id="submit-lookup-task">查询任务</button>
+          <button id="stop-lookup-task" class="danger-btn">停止刷新</button>
+          <div class="row" style="margin-top: 12px;">
+            <strong>任务类型：</strong>
+            <span id="lookup-task-type">-</span>
+            <span id="lookup-task-status" class="status pending">空闲</span>
+          </div>
+          <pre id="lookup-task-json">等待查询中...</pre>
         </section>
       </div>
 
@@ -237,6 +314,10 @@
       const ingestIdEl = document.getElementById("ingest-id");
       const ingestStatusEl = document.getElementById("ingest-status");
       const ingestJsonEl = document.getElementById("ingest-json");
+      const ingestProgressTextEl = document.getElementById("ingest-progress-text");
+      const ingestProgressFillEl = document.getElementById("ingest-progress-fill");
+      const ingestCurrentPatchEl = document.getElementById("ingest-current-patch");
+      const ingestEtaEl = document.getElementById("ingest-eta");
 
       const queryIdEl = document.getElementById("query-id");
       const queryStatusEl = document.getElementById("query-status");
@@ -245,19 +326,32 @@
       const deleteIdEl = document.getElementById("delete-id");
       const deleteStatusEl = document.getElementById("delete-status");
       const deleteJsonEl = document.getElementById("delete-json");
+      const graphSummaryStatusEl = document.getElementById("graph-summary-status");
+      const graphSummaryJsonEl = document.getElementById("graph-summary-json");
+      const purgeStatusEl = document.getElementById("purge-status");
+      const purgeJsonEl = document.getElementById("purge-json");
+      const lookupTaskIdEl = document.getElementById("lookup-task-id");
+      const lookupTaskTypeEl = document.getElementById("lookup-task-type");
+      const lookupTaskStatusEl = document.getElementById("lookup-task-status");
+      const lookupTaskJsonEl = document.getElementById("lookup-task-json");
+      const lookupAutoRefreshEl = document.getElementById("lookup-auto-refresh");
 
       const resultCardsEl = document.getElementById("result-cards");
       const geoWindowJsonEl = document.getElementById("geo-window-json");
       const geoWindowImgEl = document.getElementById("geo-window-img");
 
       const polls = new Map();
+      let taskLookupPollHandle = null;
       const statusTextMap = {
         idle: "空闲",
         pending: "排队中",
         running: "运行中",
+        canceling: "终止中",
+        canceled: "已终止",
         completed: "已完成",
         failed: "失败",
       };
+      const terminalStatuses = new Set(["completed", "failed", "canceled"]);
 
       function setStatus(el, status) {
         el.textContent = statusTextMap[status] || status;
@@ -266,6 +360,39 @@
 
       function pretty(obj) {
         return JSON.stringify(obj, null, 2);
+      }
+
+      function formatDurationSeconds(totalSeconds) {
+        const sec = Math.max(0, Math.floor(Number(totalSeconds || 0)));
+        if (!Number.isFinite(sec) || sec <= 0) return "-";
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        if (h > 0) return `${h}小时${m}分${s}秒`;
+        if (m > 0) return `${m}分${s}秒`;
+        return `${s}秒`;
+      }
+
+      function updateIngestProgress(progress) {
+        const p = progress || {};
+        const total = Number.isFinite(Number(p.total_count)) ? Number(p.total_count) : 0;
+        const processed = Number.isFinite(Number(p.processed_count)) ? Number(p.processed_count) : 0;
+        const percent =
+          Number.isFinite(Number(p.progress_percent))
+            ? Math.max(0, Math.min(100, Number(p.progress_percent)))
+            : (total > 0 ? Math.max(0, Math.min(100, (processed / total) * 100)) : 0);
+
+        ingestProgressTextEl.textContent = `进度：${processed} / ${total}（${percent.toFixed(2)}%）`;
+        ingestProgressFillEl.style.width = `${percent.toFixed(2)}%`;
+
+        const currentPatchId = typeof p.current_patch_id === "string" && p.current_patch_id ? p.current_patch_id : "-";
+        ingestCurrentPatchEl.textContent = `当前 Patch：${currentPatchId}`;
+
+        const throughput = Number.isFinite(Number(p.throughput_per_hour)) ? Number(p.throughput_per_hour) : null;
+        const etaSeconds = Number.isFinite(Number(p.eta_seconds)) ? Number(p.eta_seconds) : null;
+        const throughputText = throughput === null ? "-" : `${throughput.toFixed(2)} patch/小时`;
+        const etaText = etaSeconds === null ? "-" : formatDurationSeconds(etaSeconds);
+        ingestEtaEl.textContent = `速度：${throughputText}，预计剩余：${etaText}`;
       }
 
       function escapeHtml(value) {
@@ -281,6 +408,95 @@
         const handle = polls.get(taskId);
         if (handle) clearInterval(handle);
         polls.delete(taskId);
+      }
+
+      function stopTaskLookupPoll() {
+        if (taskLookupPollHandle) {
+          clearInterval(taskLookupPollHandle);
+          taskLookupPollHandle = null;
+        }
+      }
+
+      function normalizeTaskId(raw) {
+        const value = String(raw || "").trim();
+        if (!value || value === "-") return "";
+        return value;
+      }
+
+      function applyTaskSnapshot(kind, data) {
+        if (kind === "ingest") {
+          setStatus(ingestStatusEl, data.status);
+          ingestJsonEl.textContent = pretty(data);
+          if (data.task_id) ingestIdEl.textContent = data.task_id;
+          updateIngestProgress(data.progress);
+          return;
+        }
+        if (kind === "query") {
+          setStatus(queryStatusEl, data.status);
+          queryJsonEl.textContent = pretty(data);
+          if (data.task_id) queryIdEl.textContent = data.task_id;
+          if (data.status === "completed" && data.result && data.result.results) {
+            renderQueryCards(data.result.results);
+          }
+          return;
+        }
+        if (kind === "delete") {
+          setStatus(deleteStatusEl, data.status);
+          deleteJsonEl.textContent = pretty(data);
+          if (data.task_id) deleteIdEl.textContent = data.task_id;
+        }
+      }
+
+      function applyLookupSnapshot(data) {
+        const status = typeof data?.status === "string" ? data.status : "failed";
+        setStatus(lookupTaskStatusEl, status);
+        lookupTaskTypeEl.textContent = typeof data?.task_type === "string" ? data.task_type : "-";
+        lookupTaskJsonEl.textContent = pretty(data);
+      }
+
+      async function fetchTaskForLookup(taskId) {
+        const res = await fetch("/v1/tasks/" + encodeURIComponent(taskId));
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          applyLookupSnapshot({
+            task_id: taskId,
+            task_type: "-",
+            status: "failed",
+            error: payload?.detail || `HTTP ${res.status}`,
+            result: null,
+          });
+          stopTaskLookupPoll();
+          return;
+        }
+        applyLookupSnapshot(payload);
+        if (terminalStatuses.has(payload.status)) {
+          stopTaskLookupPoll();
+        }
+      }
+
+      function startTaskLookup(taskId) {
+        stopTaskLookupPoll();
+        fetchTaskForLookup(taskId).catch((err) => {
+          applyLookupSnapshot({
+            task_id: taskId,
+            task_type: "-",
+            status: "failed",
+            error: String(err),
+            result: null,
+          });
+        });
+        if (!lookupAutoRefreshEl.checked) return;
+        taskLookupPollHandle = setInterval(() => {
+          fetchTaskForLookup(taskId).catch((err) => {
+            applyLookupSnapshot({
+              task_id: taskId,
+              task_type: "-",
+              status: "failed",
+              error: String(err),
+              result: null,
+            });
+          });
+        }, 2000);
       }
 
       function renderQueryCards(results) {
@@ -417,22 +633,8 @@
           throw new Error("任务获取失败: " + res.status);
         }
         const data = await res.json();
-
-        if (kind === "ingest") {
-          setStatus(ingestStatusEl, data.status);
-          ingestJsonEl.textContent = pretty(data);
-        } else if (kind === "query") {
-          setStatus(queryStatusEl, data.status);
-          queryJsonEl.textContent = pretty(data);
-          if (data.status === "completed" && data.result && data.result.results) {
-            renderQueryCards(data.result.results);
-          }
-        } else if (kind === "delete") {
-          setStatus(deleteStatusEl, data.status);
-          deleteJsonEl.textContent = pretty(data);
-        }
-
-        if (data.status === "completed" || data.status === "failed") {
+        applyTaskSnapshot(kind, data);
+        if (terminalStatuses.has(data.status)) {
           stopPoll(taskId);
         }
       }
@@ -444,6 +646,34 @@
           fetchTask(taskId, kind).catch(console.error);
         }, 2000);
         polls.set(taskId, handle);
+      }
+
+      async function cancelTask(kind, taskId) {
+        const normalizedTaskId = normalizeTaskId(taskId);
+        if (!normalizedTaskId) {
+          const message = { error: "当前没有可终止的任务。" };
+          if (kind === "ingest") ingestJsonEl.textContent = pretty(message);
+          if (kind === "query") queryJsonEl.textContent = pretty(message);
+          if (kind === "delete") deleteJsonEl.textContent = pretty(message);
+          return;
+        }
+        const res = await fetch("/v1/tasks/" + encodeURIComponent(normalizedTaskId) + "/cancel", {
+          method: "POST",
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const payload = { task_id: normalizedTaskId, error: data };
+          if (kind === "ingest") ingestJsonEl.textContent = pretty(payload);
+          if (kind === "query") queryJsonEl.textContent = pretty(payload);
+          if (kind === "delete") deleteJsonEl.textContent = pretty(payload);
+          return;
+        }
+        applyTaskSnapshot(kind, data);
+        if (terminalStatuses.has(data.status)) {
+          stopPoll(normalizedTaskId);
+        } else {
+          startPolling(normalizedTaskId, kind);
+        }
       }
 
       document.getElementById("submit-ingest").addEventListener("click", async () => {
@@ -460,7 +690,14 @@
         }
         ingestIdEl.textContent = data.task_id;
         setStatus(ingestStatusEl, data.status);
+        updateIngestProgress(null);
         startPolling(data.task_id, "ingest");
+      });
+
+      document.getElementById("cancel-ingest").addEventListener("click", async () => {
+        cancelTask("ingest", ingestIdEl.textContent).catch((err) => {
+          ingestJsonEl.textContent = pretty({ error: String(err) });
+        });
       });
 
       document.getElementById("submit-query").addEventListener("click", async () => {
@@ -482,6 +719,12 @@
         startPolling(data.task_id, "query");
       });
 
+      document.getElementById("cancel-query").addEventListener("click", async () => {
+        cancelTask("query", queryIdEl.textContent).catch((err) => {
+          queryJsonEl.textContent = pretty({ error: String(err) });
+        });
+      });
+
       document.getElementById("submit-delete").addEventListener("click", async () => {
         const patchId = document.getElementById("delete-patch-id").value.trim();
         const deleteOrphanConcepts = document.getElementById("delete-orphan").checked;
@@ -498,6 +741,101 @@
         deleteIdEl.textContent = data.task_id;
         setStatus(deleteStatusEl, data.status);
         startPolling(data.task_id, "delete");
+      });
+
+      document.getElementById("cancel-delete").addEventListener("click", async () => {
+        cancelTask("delete", deleteIdEl.textContent).catch((err) => {
+          deleteJsonEl.textContent = pretty({ error: String(err) });
+        });
+      });
+
+      document.getElementById("refresh-graph-summary").addEventListener("click", async () => {
+        setStatus(graphSummaryStatusEl, "running");
+        graphSummaryJsonEl.textContent = "图谱状态读取中...";
+        try {
+          const res = await fetch("/v1/admin/graph-summary");
+          const data = await res.json();
+          if (!res.ok) {
+            setStatus(graphSummaryStatusEl, "failed");
+            graphSummaryJsonEl.textContent = pretty(data);
+            return;
+          }
+          setStatus(graphSummaryStatusEl, "completed");
+          graphSummaryJsonEl.textContent = pretty(data);
+        } catch (err) {
+          setStatus(graphSummaryStatusEl, "failed");
+          graphSummaryJsonEl.textContent = pretty({ error: String(err) });
+        }
+      });
+
+      document.getElementById("submit-purge-all").addEventListener("click", async () => {
+        const confirmed = confirm("将清空 Neo4j 图谱、Data Cube、STAC 和任务映射。是否继续？");
+        if (!confirmed) return;
+
+        const deleteTaskHistory = document.getElementById("purge-delete-task-history").checked;
+        setStatus(purgeStatusEl, "running");
+        purgeJsonEl.textContent = "清空执行中...";
+        try {
+          const res = await fetch("/v1/admin/purge-all", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ delete_task_history: deleteTaskHistory }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setStatus(purgeStatusEl, "failed");
+            purgeJsonEl.textContent = pretty(data);
+            return;
+          }
+          setStatus(purgeStatusEl, "completed");
+          purgeJsonEl.textContent = pretty(data);
+
+          ingestIdEl.textContent = "-";
+          queryIdEl.textContent = "-";
+          deleteIdEl.textContent = "-";
+          setStatus(ingestStatusEl, "idle");
+          setStatus(queryStatusEl, "idle");
+          setStatus(deleteStatusEl, "idle");
+          ingestJsonEl.textContent = "等待任务中...";
+          queryJsonEl.textContent = "等待任务中...";
+          deleteJsonEl.textContent = "等待任务中...";
+          updateIngestProgress(null);
+          renderQueryCards([]);
+          for (const taskId of Array.from(polls.keys())) {
+            stopPoll(taskId);
+          }
+          stopTaskLookupPoll();
+          lookupTaskTypeEl.textContent = "-";
+          setStatus(lookupTaskStatusEl, "idle");
+          lookupTaskJsonEl.textContent = "等待查询中...";
+          setStatus(graphSummaryStatusEl, "idle");
+          graphSummaryJsonEl.textContent = "已清空，请重新刷新图谱状态。";
+        } catch (err) {
+          setStatus(purgeStatusEl, "failed");
+          purgeJsonEl.textContent = pretty({ error: String(err) });
+        }
+      });
+
+      document.getElementById("submit-lookup-task").addEventListener("click", async () => {
+        const taskId = normalizeTaskId(lookupTaskIdEl.value);
+        if (!taskId) {
+          applyLookupSnapshot({
+            task_id: null,
+            task_type: "-",
+            status: "failed",
+            error: "请先输入 task_id。",
+            result: null,
+          });
+          return;
+        }
+        startTaskLookup(taskId);
+      });
+
+      document.getElementById("stop-lookup-task").addEventListener("click", async () => {
+        stopTaskLookupPoll();
+        if (!terminalStatuses.has((lookupTaskStatusEl.className || "").replace("status ", ""))) {
+          setStatus(lookupTaskStatusEl, "idle");
+        }
       });
 
       document.getElementById("submit-geo-window").addEventListener("click", async () => {

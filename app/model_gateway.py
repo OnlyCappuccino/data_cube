@@ -11,6 +11,7 @@ from app.services.stub_models import (
     clip_embed_image,
     clip_embed_text,
     decompose_task_heuristic,
+    extract_open_semantic_terms_heuristic,
     extract_semantic_evidence_heuristic,
 )
 
@@ -28,6 +29,12 @@ class EvidenceExtractRequest(BaseModel):
     candidate_concepts: list[str] = Field(default_factory=list)
 
 
+class OpenSemanticTermsRequest(BaseModel):
+    image_uri: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    max_terms: int = Field(default=12, ge=1, le=50)
+
+
 class EmbedTextRequest(BaseModel):
     text: str
 
@@ -42,6 +49,13 @@ real_backend = RealModelGatewayBackend(gateway_settings)
 
 @app.on_event("startup")
 def startup_prewarm() -> None:
+    logger.info(
+        "model gateway startup: backend=%s clip_backend=%s mm_vision_base_url=%s mm_vision_model=%s",
+        gateway_settings.model_gateway_backend,
+        gateway_settings.clip_backend,
+        gateway_settings.mm_vision_base_url,
+        gateway_settings.mm_vision_model,
+    )
     if gateway_settings.model_gateway_backend.lower() != "real_local":
         return
     if gateway_settings.clip_backend.lower() != "remoteclip_local":
@@ -77,6 +91,7 @@ def decompose_task(req: DecomposeRequest) -> dict[str, Any]:
         try:
             return real_backend.decompose_task(req.text)
         except Exception as exc:
+            logger.exception("MM-Text backend failed text_len=%s", len(req.text))
             raise HTTPException(status_code=502, detail=f"MM-Text backend failed: {exc}") from exc
     spec = decompose_task_heuristic(req.text)
     return {
@@ -115,6 +130,11 @@ def extract_semantic_evidence(req: EvidenceExtractRequest) -> dict[str, Any]:
         try:
             return real_backend.extract_semantic_evidence(req.image_uri, req.metadata, req.candidate_concepts)
         except Exception as exc:
+            logger.exception(
+                "MM-Vision backend failed image_uri=%s candidate_count=%s",
+                req.image_uri,
+                len(req.candidate_concepts),
+            )
             raise HTTPException(status_code=502, detail=f"MM-Vision backend failed: {exc}") from exc
     evidence, relations, unresolved = extract_semantic_evidence_heuristic(
         image_uri=req.image_uri,
@@ -139,6 +159,10 @@ def extract_semantic_evidence(req: EvidenceExtractRequest) -> dict[str, Any]:
                 "source": ev.source,
                 "clip_score": ev.clip_score,
                 "mllm_score": ev.mllm_score,
+                "mllm_raw_status": ev.mllm_raw_status,
+                "mllm_raw_confidence": ev.mllm_raw_confidence,
+                "mllm_presence_score": ev.mllm_presence_score,
+                "evidence_type": ev.evidence_type,
                 "fused_confidence": ev.fused_confidence,
             }
             for ev in evidence
@@ -162,6 +186,28 @@ def extract_semantic_evidence(req: EvidenceExtractRequest) -> dict[str, Any]:
         "reasoning": {
             "checkpoint": "mm-vision-checkpoint-b",
             "strategy": "heuristic-evidence-extraction",
+        },
+    }
+
+
+@app.post("/internal/extract_open_semantic_terms")
+def extract_open_semantic_terms(req: OpenSemanticTermsRequest) -> dict[str, Any]:
+    if gateway_settings.model_gateway_backend.lower() == "real_local":
+        try:
+            return real_backend.extract_open_semantic_terms(req.image_uri, req.metadata, req.max_terms)
+        except Exception as exc:
+            logger.exception("MM-Vision open terms backend failed image_uri=%s", req.image_uri)
+            raise HTTPException(status_code=502, detail=f"MM-Vision open terms backend failed: {exc}") from exc
+    terms = extract_open_semantic_terms_heuristic(
+        image_uri=req.image_uri,
+        metadata=req.metadata,
+        max_terms=req.max_terms,
+    )
+    return {
+        "terms": terms,
+        "reasoning": {
+            "checkpoint": "mm-vision-checkpoint-b",
+            "strategy": "heuristic-open-vocabulary-terms",
         },
     }
 
